@@ -1,0 +1,17 @@
+{
+  "schema": "mozi.policy/v2",
+  "role": "velocity",
+  "name": "walk",
+  "onnx": {
+    "file": "walk.onnx",
+    "sha256": "b3fdc7272942dd402796e61b4a034a6e215ce902038e6c4abe4fee1b139c888b"
+  },
+  "training_contract": {
+    "task": "velocity",
+    "observation_names": "base_ang_vel,projected_gravity,joint_pos,joint_vel,actions,command",
+    "command_names": "twist",
+    "joint_names": "head,right_shoulder_pitch,right_shoulder_roll,right_elbow,right_hip_yaw,right_hip_roll,right_hip_pitch,right_knee,right_ankle_pitch,right_ankle_roll,left_shoulder_pitch,left_shoulder_roll,left_elbow,left_hip_yaw,left_hip_roll,left_hip_pitch,left_knee,left_ankle_pitch,left_ankle_roll",
+    "default_joint_pos": "0,0,-0.087266462599716474,0,0,0,-0.043633231299858237,0.087266462599716474,-0.043633231299858237,0,0,0.087266462599716474,0,0,0,-0.043633231299858237,0.087266462599716474,-0.043633231299858237,0",
+    "action_scale": "1.0"
+  }
+}

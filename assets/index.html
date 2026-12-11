@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#244d40">
+  <title>mozi · 机器人工作台</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/">mozi<span>机器人工作台</span></a>
+    <p class="eyebrow">WORKSPACE / 本地控制</p>
+    <nav aria-label="工作区">
+      <button class="tab active" data-panel="overview" aria-current="page"><span>01</span>实时总览</button>
+      <button class="tab" data-panel="control"><span>02</span>运动控制</button>
+      <button class="tab" data-panel="calibration"><span>03</span>中位与标零</button>
+      <button class="tab" data-panel="diagnostic"><span>04</span>链路诊断</button>
+      <button class="tab" data-panel="jointtest"><span>05</span>关节方向</button>
+    </nav>
+    <div class="device-card"><span class="status-dot"></span> mozi / 本地设备<p>19 个关节 · Feetech 1910<br>QMI8658 · ONNX 推理</p><small>50 Hz 策略 / 100 Hz 舵机 / IMU 400 Hz 读取、100 Hz 上报</small></div>
+    <p class="sidebar-note">先支撑机体，再使能。<br>急停卸力后，请手动重新使能。</p>
+  </aside>
+  <div class="workspace">
+    <header><div><p class="eyebrow">MOZI CONTROL STUDIO</p><h1 id="page-title">实时总览</h1></div><div class="header-actions"><span id="connection" role="status">正在连接</span><button id="stop" class="danger">立即卸力 <kbd>Esc</kbd></button></div></header>
+    <main>
+      <div id="notice" role="alert">首次上电请支撑 mozi，确认关节方向与机械限位。</div>
+      <section class="metrics" aria-label="运行状态">
+        <article><span>控制模式</span><strong id="mode">—</strong><small id="policy-state">等待策略状态</small></article>
+        <article><span>反馈时效</span><strong id="age">—</strong><small>反馈超时自动卸力</small></article>
+        <article><span>在线关节</span><strong id="joints">— / 19</strong><small id="preflight">等待硬件预检</small></article>
+        <article><span>IMU / MCU 使能</span><strong id="imu">—</strong><small>使能标志不等于物理力矩读回</small></article>
+      </section>
+      <section id="overview" class="panel">
+        <article class="card"><p class="eyebrow">READY TO MOVE</p><h2>准备好，再迈出下一步</h2><p>按顺序检查反馈、默认姿态和策略状态。不再只根据模式名称判断行走是否执行。</p><ol id="readiness" class="checklist"></ol><button class="primary" data-open="control">前往运动控制 →</button></article>
+        <article class="card"><div class="card-heading"><div><p class="eyebrow">TARGET / FEEDBACK</p><h2>关节跟踪</h2></div><select id="chart-joint" aria-label="选择跟踪关节"></select></div><div class="legend"><span class="target-key">Linux 目标</span><span class="feedback-key">实际位置</span><span>单位 rad</span></div><svg id="joint-chart" viewBox="0 0 600 180" role="img" aria-label="最近采样的关节目标与位置"><path class="chart-grid" d="M0 45H600 M0 90H600 M0 135H600"/><polyline id="target-line" class="target-line"/><polyline id="position-line" class="position-line"/></svg><p id="chart-value">等待关节数据</p><small>曲线是浏览器接收的快照，不是实时总线采样。</small></article>
+        <article class="card wide"><p class="eyebrow">ATTITUDE / SENSORS</p><h2>姿态与传感器</h2><dl id="overview-imu-detail" class="detail-list sensor-summary"></dl><p>姿态以机体投影重力显示；加速度与角速度使用策略传感器坐标系，向量顺序为 X / Y / Z。加速度包含重力，静止模长约 9.8 m/s²；过期数据不可作为当前姿态依据。</p></article>
+        <article class="card wide"><p class="eyebrow">COMMAND PIPELINE</p><h2>运动链路</h2><div class="pipeline"><div><span>网页 → Linux</span><strong id="input-state">—</strong></div><div><span>ONNX 成功推理</span><strong id="inferences">—</strong></div><div><span>Linux 发送序号</span><strong id="sent-sequence">—</strong></div><div><span>MCU 接收序号</span><strong id="ack-sequence">—</strong></div></div><p>MCU 接收命令不代表关节已经到位；请对照实际位置和 MCU 目标。</p></article>
+      </section>
+      <section id="control" class="panel" hidden>
+        <article class="card"><p class="eyebrow">01 / ARM & POLICY</p><h2>运动模式</h2><p>先使能默认姿态，等待渐变完成、MCU 确认及姿态检查，再启动所选步态。</p><label>行走策略 <select id="velocity-policy"><option value="">默认行走</option></select></label><div class="mode-actions"><button data-mode="neutral" class="primary">① 默认姿态 / 使能</button><button data-mode="walk">② 启动所选步态</button><button data-mode="hold">保持当前姿态</button></div><p id="walk-hint" class="hint">等待设备状态</p><p class="muted">停止移动仅将速度指令归零，策略仍可能保持平衡；“立即卸力”才会关闭力矩。</p></article>
+        <article class="card"><p class="eyebrow">02 / HOLD TO MOVE</p><h2>方向控制</h2><p>按住移动，松开归零。W / A / S / D 平移，Q / E 转向；可组合按键。</p><div class="direction-pad"><button data-axis="vtheta" data-value="1" aria-label="左转">↶ <kbd>Q</kbd></button><button data-axis="vx" data-value="1" aria-label="前进">↑ <kbd>W</kbd></button><button data-axis="vtheta" data-value="-1" aria-label="右转">↷ <kbd>E</kbd></button><button data-axis="vy" data-value="1" aria-label="向左">← <kbd>A</kbd></button><button id="zero-command">停止移动</button><button data-axis="vy" data-value="-1" aria-label="向右">→ <kbd>D</kbd></button><span></span><button data-axis="vx" data-value="-1" aria-label="后退">↓ <kbd>S</kbd></button></div><label class="speed" for="speed">指令幅度 <output id="speed-value">30%</output></label><input id="speed" type="range" min="0" max="1" value="0.3" step="0.05"><p id="velocity" class="mono">vx 0.00 · vy 0.00 · ω 0.00</p><small>显示 Linux 生效速度（m/s、rad/s）；幅度为零不会产生方向指令。</small></article>
+        <article class="card wide"><p class="eyebrow">03 / POLICY PLAYBACK</p><h2>动作播放</h2><p>列出 models 目录中已通过校验的动作策略。先进入默认姿态并等待渐变完成；开始后先缓慢过渡到动作起始姿态并稳定，再按训练节拍播放，结束后保持最后姿态，不会自动回到默认姿态。</p><div class="table-toolbar"><label>动作 <select id="play-policy" aria-label="选择动作策略"></select></label><button id="play-start" class="primary">▶ 开始播放</button><button data-mode="hold">停止并保持当前姿态</button><button id="play-reload" title="卸力状态下从磁盘重新扫描策略，无需重启容器">热重载策略</button><button id="play-delete" class="danger" title="卸力状态下删除当前选中的策略目录">删除所选</button></div><p id="play-hint" class="hint">等待设备状态</p><dl id="play-detail" class="detail-list"></dl><small>播放中姿态持续超过倾倒阈值时自动中止并保持安全姿态，不再自动续播；Esc 随时卸力。若策略声明了分体增益（如腿 P=12 / 臂头 P=5），进入播放时自动写入舵机 RAM（不损耗 EEPROM），卸力后恢复 EEPROM 默认值。</small></article>
+      </section>
+      <section id="calibration" class="panel" hidden>
+        <article class="card wide"><div class="card-heading"><div><p class="eyebrow">JOINT WORKBENCH</p><h2>单关节使能、中位保持与机械标零</h2></div><div class="actions"><button id="enter-cal">进入校准</button><button id="exit-cal">退出并卸力</button></div></div><p>先卸力并支撑机体。点击“进入校准”表示已确认操作风险，本次会话不再逐次弹窗。“使能”只给该关节在当前位置上力矩保持，不移动；“卸力”只放开该关节，其他已保持的关节不受影响；“力矩”列以 MCU 确认的结果为准。中位保持使舵机移动到该关节的零位（raw 2048；肩俯仰为 1536 / 2560），不修改零点；点击“标零”前必须摆好该关节的机械零位，此操作永久重设内部中位。肩俯仰同样在机械零位（手臂自然下垂）标零，MCU 会再改写一次位置偏移，使内部中位落在前抬 45° 处。保留已有增益。已中位保持或标零完成的关节会<strong>持续保持力矩</strong>，操作下一个关节时只释放正在操作的那一个，其余保持不动；不自动退出校准。退出校准、心跳超时、任一操作失败或已保持的关节掉线时，全部卸力。</p><p class="calibration-legend">硬件确认成功后：绿色 ✓ 表示已标零，蓝色 ✓ 表示已中位保持，两者都表示该关节正在保持力矩。任一操作失败（MCU 会全部卸力）、退出校准或断开连接后清除。</p><div class="table-toolbar"><label>关节分组 <select id="joint-group"><option value="all">全部关节</option><option value="10">左腿 · 10–15</option><option value="20">右腿 · 20–25</option><option value="30">左臂 · 30–32</option><option value="40">右臂 · 40–42</option><option value="50">头部 · 50</option></select></label><span id="service-result" role="status">等待校准操作</span></div><div class="table-toolbar gain-toolbar"><label>Kp <input id="gain-kp" type="number" min="1" max="255" step="1" value="5" aria-label="写入的 P 增益"></label><label>Kd <input id="gain-kd" type="number" min="0" max="255" step="1" placeholder="留空 = 保持原值" aria-label="写入的 D 增益"></label><button id="gain-read-group">读取当前分组增益</button><button id="gain-write-group">写入当前分组增益</button><span id="gain-batch-result" role="status"></span></div><div class="table-toolbar id-toolbar"><button id="id-scan">扫描总线</button><label>舵机当前 ID <select id="id-source" aria-label="扫描到的舵机（当前 ID）"><option value="">请先扫描总线</option></select></label><label>改为关节 <select id="id-joint" aria-label="目标关节（使用其配置 ID）"></select></label><button id="id-write">写入 ID</button><span id="id-result" role="status">换舵机时先点“扫描总线”，再从列表里选择要改写的舵机；写入为永久 EEPROM 修改，完成后该舵机卸力。</span></div><p class="gain-note">“扫描总线”只读不写，逐个探测 ID 0–253（约 6 秒），列出所有应答的舵机及其当前位置（raw）。列表里的 #序号只在本次扫描内有效：用手转动某个舵机后重新扫描，位置变化的那一项就是它。多个舵机共用同一个 ID 时只显示一项，并标为“重复”，不能选择：总线协议没有序列号，无法分别寻址这些舵机，写入会把它们一起改掉。请断开其余舵机，只保留一个，再扫描并改写。已被占用（在线）的关节不能选为目标。ID 写错了可以直接再改：已在线关节的 ID 也能选作源，确认框会提示该关节改写后离线；改过 ID 后，退出校准时 MCU 会重新预检所有关节。</p><p class="gain-note">增益以舵机 <strong>EEPROM</strong> 为准：MCU 预检时读取 EEPROM 并复制到 RAM，每次使能前再写一次 RAM。“写增益”只在卸力的校准模式下进行，会释放该关节的力矩，并永久写入 EEPROM（断电后仍保留）。EEPROM 寿命有限：值相同时 MCU 跳过 EEPROM 写入；同一关节两次写入至少间隔 <span id="gain-interval">2</span> 秒，每次启动应用后每个关节最多改写 <span id="gain-limit">10</span> 次；失败不自动重试。Kd 留空表示保持该关节已读到的 D（需先读取）。黄色：P 与期望值 <span id="gain-expected">5</span> 不一致；红色：EEPROM 与 RAM 不一致。</p><div class="table-scroll"><table><thead><tr><th>关节 / ID</th><th>在线</th><th>力矩</th><th>实际 rad</th><th>Linux 目标</th><th>MCU 目标</th><th>增益 P/D<br><small>EEPROM · RAM</small></th><th>操作</th></tr></thead><tbody id="servo-list"></tbody></table></div><small>标零和中位保持必须等待 MCU 校准确认；校准数据以硬件回复为准，失败不自动重试。离开此页、隐藏页面或心跳超时仍会结束校准并卸力。</small></article>
+      </section>
+      <section id="diagnostic" class="panel" hidden>
+        <article class="card"><h2>陀螺仪静止零偏校准</h2><p>先卸力，将机体固定在稳固支架上并等待传感器预热稳定。按当前 IMU 坐标约定保持机体直立，确认加速度约为 (0, -1, 0) g，再采样 1.5 秒；期间不要触碰或转动机器人。姿势不正、波动或采集中断会拒绝更新。</p><div class="actions"><button id="gyro-cal-start">已固定并直立静止，开始校准</button><button id="gyro-cal-cancel">取消校准</button></div><p id="gyro-cal-state" role="status">等待设备状态</p><small>成功后自动保存并用于策略及姿态融合，重启后加载。更换 IMU 或修改轴映射后必须重新校准。请在完成后继续静置，检查校准后的角速度是否接近零。</small></article>
+        <article class="card"><p class="eyebrow">ACCELEROMETER</p><h2>加速度计多朝向标定</h2><p>每颗 IMU 单独标定，结果保存在板子上，重启后自动加载。走路或回放策略运行时不能标定。可以卸力，也可以进入默认姿态（使能），双手拿稳机器人：点“开始新标定”，依次摆到不同朝向——直立、倒立、前趴、后仰、左侧躺、右侧躺，再加至少两个斜向——每摆好一个就保持不动，点“采集当前朝向”（静止平均 1.5 秒）。每个传感器轴都要有正反两个方向，凑够 8 个朝向后点“计算并写入”。拟合每轴零偏和比例，要求每个朝向校正后的加速度模长都是 1 g；残差过大或数值异常会拒绝，原标定保持不变。</p><div class="actions"><button id="accel-cal-start">开始新标定</button><button id="accel-cal-capture">采集当前朝向</button><button id="accel-cal-undo">撤销上一个</button><button id="accel-cal-solve">计算并写入</button><button id="accel-cal-cancel">取消</button></div><p id="accel-cal-state" role="status">等待设备状态</p><dl id="accel-cal-detail" class="detail-list"></dl><small>下方“姿态与传感器”显示的是校准后的加速度；原始值只在链路采集文件（acceleration_g）里。更换 IMU、换板或修改 MCU 轴映射后必须重新标定，标定文件不能跨设备复用。</small></article>
+        <article class="card"><p class="eyebrow">ATTITUDE GATE</p><h2>姿态与传感器</h2><dl id="imu-detail" class="detail-list"></dl><p>保持现有训练坐标约定，不自动翻转 IMU 轴。行走中姿态不满足原阈值时保留上次身体关节目标，不跳回默认姿态；姿态恢复后继续推理。保持目标不代表能维持平衡，失联等故障仍卸力。</p></article>
+        <article class="card wide"><div class="card-heading"><div><p class="eyebrow">CHAIN CAPTURE</p><h2>链路数据采集</h2></div><button id="capture-download" disabled>下载采集文件</button></div><p>采集默认关闭。开启后按档位速率把 IMU 样本、策略观测与原始动作、发送命令和舵机反馈写入本机 JSONL，每条带会话号、单调时间、MCU 采样时间与命令序号，可逐帧对齐四者。采集不改变模式、力矩或策略；队列溢出只丢记录并计数，不阻塞控制。</p><div class="table-toolbar"><label><input id="capture-enabled" type="checkbox"> 启用采集</label><label>采样档位 <select id="capture-profile"><option value="latency">latency · 行走延迟（逐次时序与 MCU 事件）</option><option value="balanced" selected>balanced · 均衡</option><option value="full">full · 全速</option><option value="sweep">sweep · 扫频（反馈逐包约 100 Hz，吊装频响测试用）</option><option value="lite">lite · 轻量（每步策略与命令，传感器稀疏）</option></select></label><label>时长（秒） <input id="capture-duration" type="number" min="1" max="300" value="60" step="1"></label></div><dl id="capture-detail" class="detail-list"></dl><small>关闭后需等写入完成才能下载；超出时长或字节上限自动停止，仅保留最近 3 个采集文件。采集文件含关节与观测顺序、安装四元数和融合参数，便于离线复算。</small></article>
+        <article class="card"><div class="card-heading"><div><p class="eyebrow">LINK HEALTH</p><h2>链路与保护</h2></div><button id="export-status">导出诊断</button></div><dl id="link-detail" class="detail-list"></dl><p>Feetech 电流反馈不可用；策略增益不直接写入舵机寄存器。MCU 独立看门狗保持有效。</p></article>
+      </section>
+      <section id="jointtest" class="panel" hidden>
+        <article class="card wide"><div class="card-heading"><div><p class="eyebrow">JOINT DIRECTION TEST</p><h2>关节方向测试</h2></div><div class="actions"><button data-mode="neutral" class="primary">进入默认姿态 / 使能</button><button id="jt-clear">清空结果</button></div></div>
+          <p>用来确认每个舵机的转动方向是否与训练模型一致。<strong>先托住或吊起躯干，让四肢悬空能自由活动</strong>，进入默认姿态并等待渐变完成。点击某个关节的“测试”，该关节会从默认姿态<strong>缓慢转动约 17–23°，保持 2.5 秒后自动回到原位</strong>，其他关节保持不动。观察实际动作是否和“训练模型中的动作”描述一致，然后点“✓ 一致”或“✗ 相反”。一次只能测试一个关节；切换模式或卸力会立即中止测试。</p>
+          <p class="hint">“前”指机器人胸口朝向，“左”指<strong>机器人自己的左手边</strong>。描述与机器人当前是站、躺还是吊着无关。</p>
+          <p id="jt-status" class="hint">等待设备状态</p>
+          <div class="table-scroll"><table><thead><tr><th>ID</th><th>关节</th><th>训练模型中的动作（点“测试”后应看到）</th><th>操作</th><th>实测位移</th><th>结论</th></tr></thead><tbody id="jt-list"></tbody></table></div>
+          <h3>本机关节方向</h3>
+          <p id="jt-summary">尚无结论。</p>
+          <p>判定为“相反”的关节，<strong>先卸力</strong>，再点该行的“改为 …”：新方向保存在本机 <code>logs/motor-signs.json</code>，立即发给 MCU，重启和更新代码后仍然有效，不需要改代码或重新烧录。改完后重新测试该关节确认。MCU 确认新方向之前不能上力。肩俯仰的方向和它的零位偏移绑定，不能在这里改。</p>
+          <p id="jt-signs" role="status">等待设备状态</p>
+          <div class="actions"><button id="jt-signs-reset">恢复默认方向</button></div>
+          <details><summary>要把方向改成所有机器的默认值（改代码并重新烧录）</summary>
+          <p>只有新装配的机器都这样装时才需要。以下按本机当前方向（含测试结论）生成，两处必须同时改：</p>
+          <pre id="jt-python" class="mono"></pre>
+          <pre id="jt-mcu" class="mono"></pre></details>
+          <small>测试只改变 Linux 发出的目标角度，不写入舵机寄存器、不改零点。测试结论保存在本次运行中，并写入运行日志（joint_test_result）；方向修改写入运行日志（motor_signs_changed）。</small>
+        </article>
+      </section>
+      <footer>mozi · 本地控制工作台 <span>切换页面或失去焦点归零方向指令；隐藏页面停止续租。</span></footer>
+    </main>
+  </div>
+</body>
+</html>

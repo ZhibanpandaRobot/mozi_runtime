@@ -1,0 +1,6 @@
+name: mozi
+description: mozi control, inference and hardware feedback
+icon: 🤖
+ports: [1024]
+bricks:
+  - arduino:web_ui

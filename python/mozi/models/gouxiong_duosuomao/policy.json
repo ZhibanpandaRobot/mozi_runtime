@@ -1,0 +1,285 @@
+{
+  "schema": "mozi.policy/v2",
+  "name": "gouxiong_duosuomao",
+  "task": "supermimic",
+  "source": "mozi-supermimic-v1",
+  "deployment_status": "candidate_not_hardware_validated",
+  "onnx": {
+    "file": "policy.onnx",
+    "input": "obs",
+    "output": "actions",
+    "time_step_input": "time_step",
+    "extra_outputs": true,
+    "metadata": {
+      "contract_version": "mozi-supermimic-v1",
+      "task": "supermimic",
+      "task_slot": "motion",
+      "joint_names": "head,right_shoulder_pitch,right_shoulder_roll,right_elbow,right_hip_yaw,right_hip_roll,right_hip_pitch,right_knee,right_ankle_pitch,right_ankle_roll,left_shoulder_pitch,left_shoulder_roll,left_elbow,left_hip_yaw,left_hip_roll,left_hip_pitch,left_knee,left_ankle_pitch,left_ankle_roll",
+      "action_joint_names": "head,right_shoulder_pitch,right_shoulder_roll,right_elbow,right_hip_yaw,right_hip_roll,right_hip_pitch,right_knee,right_ankle_pitch,right_ankle_roll,left_shoulder_pitch,left_shoulder_roll,left_elbow,left_hip_yaw,left_hip_roll,left_hip_pitch,left_knee,left_ankle_pitch,left_ankle_roll",
+      "tree_joint_names": "head,right_shoulder_pitch,right_shoulder_roll,right_elbow,right_hip_pitch,right_hip_roll,right_hip_yaw,right_knee,right_ankle_pitch,right_ankle_roll,left_shoulder_pitch,left_shoulder_roll,left_elbow,left_hip_pitch,left_hip_roll,left_hip_yaw,left_knee,left_ankle_pitch,left_ankle_roll",
+      "body_names": "trunk,head,right_shoulder_pitch,right_shoulder_roll,right_elbow,right_hip_pitch,right_hip_roll,right_hip_yaw,right_knee,right_ankle_pitch,foot,left_shoulder_pitch,left_shoulder_roll,left_elbow,left_hip_pitch,left_hip_roll,left_hip_yaw,left_knee,left_ankle_pitch,foot_2",
+      "anchor_body_name": "trunk",
+      "default_joint_pos": "0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0",
+      "action_scale": "0.25,1.05,1.05,0.55,0.55,0.6,0.55,0.75,0.35,0.2,1.05,1.05,0.55,0.55,0.6,0.55,0.75,0.35,0.2",
+      "joint_limits": "{\"head\": [-0.785, 0.785], \"right_shoulder_pitch\": [-3.142, 1.571], \"right_shoulder_roll\": [-3.142, 0.0], \"right_elbow\": [-1.571, 1.571], \"right_hip_yaw\": [-1.571, 1.571], \"right_hip_roll\": [-1.745, 0.524], \"right_hip_pitch\": [-1.571, 1.571], \"right_knee\": [0.0, 2.269], \"right_ankle_pitch\": [-0.873, 0.873], \"right_ankle_roll\": [-0.524, 0.524], \"left_shoulder_pitch\": [-3.142, 1.571], \"left_shoulder_roll\": [0.0, 3.142], \"left_elbow\": [-1.571, 1.571], \"left_hip_yaw\": [-1.571, 1.571], \"left_hip_roll\": [-0.524, 1.745], \"left_hip_pitch\": [-1.571, 1.571], \"left_knee\": [0.0, 2.269], \"left_ankle_pitch\": [-0.873, 0.873], \"left_ankle_roll\": [-0.524, 0.524]}",
+      "policy_dt": "0.02",
+      "history_length": "8",
+      "proprio_obs_dim": "63",
+      "term_widths": "[3, 3, 19, 19, 19]",
+      "observation_names": "[\"projected_gravity\", \"base_ang_vel\", \"joint_pos\", \"joint_vel\", \"actions\", \"command\", \"motion_anchor_ori_b\"]",
+      "observation_history_lengths": "[8, 8, 8, 8, 8, 1, 1]",
+      "input_dim": "944",
+      "action_dim": "19",
+      "has_motion_buffers": "true",
+      "motion_length": "501",
+      "cyclic_motion": "true",
+      "motion_sha256": "97e298d64bd625e88df0ec80f5dfac6738b8bf74d6be903537ede98e295f08e9",
+      "gyro_frame": "trunk",
+      "action_semantics": "clip(default_joint_pos + action_scale * clip(action, -action_clip, action_clip), joint_limits)",
+      "action_clip": "3.0",
+      "last_action_semantics": "clipped",
+      "anchor_ori_yaw_align": "current",
+      "joint_vel_source": "encoder_fd",
+      "kp_fw_legs": "16.0",
+      "kp_fw_others": "10.0",
+      "kp_fw_per_joint": "8.0,10.0,10.0,10.0,14.0,20.0,16.0,16.0,14.0,14.0,10.0,10.0,10.0,14.0,20.0,16.0,16.0,14.0,14.0"
+    },
+    "sha256": "1bdd87ed09b41d5eb85ac91233db667fead7a6a8d38c2f9f87594708aa2f9313"
+  },
+  "dt": 0.02,
+  "joints": [
+    "head",
+    "right_shoulder_pitch",
+    "right_shoulder_roll",
+    "right_elbow",
+    "right_hip_yaw",
+    "right_hip_roll",
+    "right_hip_pitch",
+    "right_knee",
+    "right_ankle_pitch",
+    "right_ankle_roll",
+    "left_shoulder_pitch",
+    "left_shoulder_roll",
+    "left_elbow",
+    "left_hip_yaw",
+    "left_hip_roll",
+    "left_hip_pitch",
+    "left_knee",
+    "left_ankle_pitch",
+    "left_ankle_roll"
+  ],
+  "home": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "observation": [
+    {
+      "term": "gravity",
+      "frame": "body",
+      "history": 8
+    },
+    {
+      "term": "gyro",
+      "frame": "body",
+      "filter": "none",
+      "history": 8
+    },
+    {
+      "term": "joint_pos",
+      "relative_to": "home",
+      "history": 8
+    },
+    {
+      "term": "joint_vel",
+      "history": 8,
+      "source": "encoder_fd"
+    },
+    {
+      "term": "last_action",
+      "history": 8
+    },
+    {
+      "term": "ref_joint_window",
+      "frames": 10,
+      "stride": 5
+    },
+    {
+      "term": "ref_anchor_ori_b",
+      "frames": 10,
+      "stride": 5,
+      "yaw_align": "current"
+    }
+  ],
+  "action": {
+    "type": "default_offset",
+    "clip": 3.0,
+    "scale": [
+      0.25,
+      1.05,
+      1.05,
+      0.55,
+      0.55,
+      0.6,
+      0.55,
+      0.75,
+      0.35,
+      0.2,
+      1.05,
+      1.05,
+      0.55,
+      0.55,
+      0.6,
+      0.55,
+      0.75,
+      0.35,
+      0.2
+    ],
+    "limits": {
+      "head": [
+        -0.785,
+        0.785
+      ],
+      "right_shoulder_pitch": [
+        -3.142,
+        1.571
+      ],
+      "right_shoulder_roll": [
+        -3.142,
+        0.0
+      ],
+      "right_elbow": [
+        -1.571,
+        1.571
+      ],
+      "right_hip_yaw": [
+        -1.571,
+        1.571
+      ],
+      "right_hip_roll": [
+        -1.745,
+        0.524
+      ],
+      "right_hip_pitch": [
+        -1.571,
+        1.571
+      ],
+      "right_knee": [
+        0.0,
+        2.269
+      ],
+      "right_ankle_pitch": [
+        -0.873,
+        0.873
+      ],
+      "right_ankle_roll": [
+        -0.524,
+        0.524
+      ],
+      "left_shoulder_pitch": [
+        -3.142,
+        1.571
+      ],
+      "left_shoulder_roll": [
+        0.0,
+        3.142
+      ],
+      "left_elbow": [
+        -1.571,
+        1.571
+      ],
+      "left_hip_yaw": [
+        -1.571,
+        1.571
+      ],
+      "left_hip_roll": [
+        -0.524,
+        1.745
+      ],
+      "left_hip_pitch": [
+        -1.571,
+        1.571
+      ],
+      "left_knee": [
+        0.0,
+        2.269
+      ],
+      "left_ankle_pitch": [
+        -0.873,
+        0.873
+      ],
+      "left_ankle_roll": [
+        -0.524,
+        0.524
+      ]
+    },
+    "last_action": "clipped"
+  },
+  "reference": {
+    "file": "motion.npz",
+    "sha256": "e722fdef7a63a62be5eb631ddfcddac36c4babb3f38911a9fd7354996b873e30",
+    "anchor_body": "trunk"
+  },
+  "lifecycle": {
+    "start_pose": "reference_first_frame",
+    "ramp_s": 3.0,
+    "settle_s": 1.0,
+    "end": "hold_after",
+    "end_policy_s": 2.0,
+    "cyclic": false
+  },
+  "safety": {
+    "fall_gravity_z": -0.65
+  },
+  "actuator": {
+    "motor": "hd1910M",
+    "kp_fw": 10.0,
+    "kp_fw_legs": 16.0,
+    "kp_fw_others": 10.0,
+    "delay_min_ms": 16.0,
+    "delay_max_ms": 48.0,
+    "delay_nominal_ms": 24.0,
+    "kp_fw_per_joint": {
+      "head": 8.0,
+      "right_shoulder_pitch": 10.0,
+      "right_shoulder_roll": 10.0,
+      "right_elbow": 10.0,
+      "right_hip_yaw": 14.0,
+      "right_hip_roll": 20.0,
+      "right_hip_pitch": 16.0,
+      "right_knee": 16.0,
+      "right_ankle_pitch": 14.0,
+      "right_ankle_roll": 14.0,
+      "left_shoulder_pitch": 10.0,
+      "left_shoulder_roll": 10.0,
+      "left_elbow": 10.0,
+      "left_hip_yaw": 14.0,
+      "left_hip_roll": 20.0,
+      "left_hip_pitch": 16.0,
+      "left_knee": 16.0,
+      "left_ankle_pitch": 14.0,
+      "left_ankle_roll": 14.0
+    }
+  },
+  "golden": {
+    "file": "golden.npz",
+    "tolerance": 0.0001
+  },
+  "role": "playback"
+}

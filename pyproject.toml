@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mozi"
+version = "0.1.0"
+description = "mozi Linux policy runtime and STM32 hardware bridge"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = ["numpy>=2,<3", "onnxruntime>=1.22,<2", "ahrs==0.4.0", "fastapi>=0.115,<1"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10", "onnx>=1.17,<2", "httpx>=0.27,<1"]
+
+[tool.setuptools]
+include-package-data = false
+license-files = ["LICENSE", "docs/licenses/*.txt", "THIRD_PARTY_NOTICES.md"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+mozi = ["models/walk/walk.onnx", "models/walk/policy.json", "model/*.urdf"]
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]
+markers = ["imu_from_state: fuse the IMU sample carried by state packets (current firmware)",
+           "walk_getup: run with the factory walk + get-up policy (other tests use the walk-only policy)"]

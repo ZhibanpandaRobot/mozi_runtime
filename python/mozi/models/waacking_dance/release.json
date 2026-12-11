@@ -1,0 +1,10 @@
+{
+  "run": "20261127_044730",
+  "iteration": 5000,
+  "onnx_sha256": "eded6ccd07607310a6e97d8a1739dfff2ea9dcc181ed509db87f1ce86ff976df",
+  "report_sha256": "aa8202441f4e17199b7a207dc3ba62b68e20e6fae594228248f6b26caf18cddb",
+  "scenario_count": 13,
+  "warnings": [],
+  "evaluation_mode": "strict",
+  "passed_scenarios": 13
+}
