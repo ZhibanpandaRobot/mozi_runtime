@@ -11,7 +11,7 @@
 
 ## 2. Before Flashing
 
-1. Download the system image from [Baidu Netdisk](https://pan.baidu.com/s/1P0EjRp4l8Ft_tFPiJQFQCQ?pwd=bxjb). The access code is `bxjb`.
+1. Download the system image from [Baidu Netdisk](https://pan.baidu.com/s/1kNYAiASQt5DdEj3AHnVU-A?pwd=1234). The access code is `1234`.
 2. Download the flashing tool from [Baidu Netdisk](https://pan.baidu.com/s/1wxxVtQIG_kKw9OAFnTfMFQ?pwd=8eze). The access code is `8eze`.
 3. Download [Arduino App Lab](https://www.arduino.cc/en/software/#app-lab-section).
 4. Have one Arduino Uno Q board ready.
