@@ -113,4 +113,14 @@
 
       ![Setting the servo zero position](../media/mozi_ServoCal_04.JPG)
 
+10. Set the servo Kp and Kd values.
+
+    1) After installing the servos in their assigned joint positions, click **Centering and Zeroing** (中位与标零) in the mozi workbench to open the servo configuration panel.
+
+    2) Click **Release Torque Now** (立即卸力) to disable torque on all servos. Click **Enter Calibration** (进入校准), then click **Scan Bus** (扫描总线) to find all servos.
+
+    3) Select each group in turn from the **Joint Group** (关节分组) dropdown. Set Kp and Kd in the order shown below. The recommended Kp values are `12` for leg joints and `8` for arm joints. Kd defaults to `0`.
+
+       ![Setting servo Kp and Kd values](../media/mozi_ServoKpKdConfig.png)
+
 If you are using the official mozi image and Arduino App Lab prompts you to update, you can skip the update.
