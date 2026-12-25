@@ -21,14 +21,13 @@ def test_degraded_single_joint_is_only_tolerated_during_running_and_before_age_l
     feedback = SimpleNamespace(mask=wire.ALL_MASK ^ 1, flags=flags, degraded_age_ms=12)
     assert health_blockers(feedback, 1, 1, True, 1) == ["joints_offline"]
     assert health_blockers(feedback, 1, 1, True, 1, running=True) == []
-    feedback.degraded_age_ms = 30
+    feedback.degraded_age_ms = 46
     assert "joints_offline" in health_blockers(feedback, 1, 1, True, 1, running=True)
     feedback.degraded_age_ms = 12
-    assert "joints_offline" in health_blockers(feedback, 1, 1, True, 1.019, running=True)
-    feedback.mask = wire.ALL_MASK ^ 0x0f
-    assert health_blockers(feedback, 1, 1, True, 1, running=True) == []
+    assert "joints_offline" in health_blockers(feedback, 1, 1, True, 1.034, running=True)
+    # The MCU decides when a dropout is a fault; many joints missing in one read is not one by itself.
     feedback.mask = wire.ALL_MASK ^ 0x1f
-    assert "joints_offline" in health_blockers(feedback, 1, 1, True, 1, running=True)
+    assert health_blockers(feedback, 1, 1, True, 1, running=True) == []
     feedback.mask = wire.ALL_MASK ^ 1
     feedback.flags |= wire.FAULT
     assert "mcu_fault" in health_blockers(feedback, 1, 1, True, 1, running=True)

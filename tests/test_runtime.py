@@ -176,7 +176,7 @@ def test_degraded_motion_uses_retained_values_then_expires_or_recovers():
     assert runtime.mode == "hold" and not runtime.status()["feedback_degraded"]
     packet[4] = 4
     runtime.receive(wire.STATE.pack(*packet))
-    clock.now += 0.019
+    clock.now += 0.034
     runtime.tick()
     assert runtime.mode == "disarmed" and "joints_offline" in runtime.fault
 

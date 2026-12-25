@@ -327,6 +327,7 @@ static void controlTask(void*, void*, void*) {
     bool skipOverrunCheck = false;
     bool liveGainsChanged = false;
     bool signsChanged = false;
+    bool newServoStatus = false;
     bool preflightAdvanced = false;
     CommandPacket current, latest;
     uint32_t received;
@@ -572,6 +573,15 @@ static void controlTask(void*, void*, void*) {
       const int32_t peakAbs = peakLoad[index] < 0 ? -int32_t(peakLoad[index]) : int32_t(peakLoad[index]);
       if (curAbs >= peakAbs) peakLoad[index] = cycleLoad[index];
     }
+    const uint8_t* servoStatus = bus.feedbackStatus();
+    for (unsigned index = 0; index < MOTOR_COUNT; ++index) {
+      const uint8_t status = servoStatus[index];
+      if (!status) continue;
+      if (status & ~telemetry.statusSeen[index]) newServoStatus = true;
+      telemetry.statusRecent[index] |= status;
+      telemetry.statusSeen[index] |= status;
+      if (telemetry.statusCount[index] < UINT16_MAX) ++telemetry.statusCount[index];
+    }
     // Idle-only low-frequency voltage (0x3E) & temperature (0x3F) poll: 1 online servo every 100 ms.
     if (!enabled && !calibrating && current.mode == DISARM && state.mask != 0 &&
         static_cast<uint32_t>(micros() - lastVoltTempUs) >= VOLT_TEMP_POLL_US) {
@@ -661,7 +671,7 @@ static void controlTask(void*, void*, void*) {
     const bool periodicTelemetry = (lastTelemetryPublishUs == 0) ||
                                    (static_cast<uint32_t>(state.sampleUs - lastTelemetryPublishUs) >= TELEMETRY_REPORT_US);
     const bool publishTelemetry = periodicTelemetry || liveGainsChanged || signsChanged ||
-                                  (preflightAdvanced && commissioned);
+                                  newServoStatus || (preflightAdvanced && commissioned);
     if (publishTelemetry) {
       if (periodicTelemetry) lastTelemetryPublishUs = state.sampleUs;
       telemetry.commissioned = commissioned ? 1 : 0;
@@ -687,6 +697,7 @@ static void controlTask(void*, void*, void*) {
     if (publishTelemetry) {
       telemetrySnapshot = telemetry;
       ++telemetryVersion;
+      if (periodicTelemetry) memset(telemetry.statusRecent, 0, sizeof(telemetry.statusRecent));
     }
     k_mutex_unlock(&stateMutex);
     if (k_sem_count_get(&reportReady)) atomic_inc(&drops);

@@ -26,12 +26,27 @@ int main() {
   guard.update(missingSecond, 61000);
   assert(guard.missingFault(missingSecond));
   guard.update(ALL_MASK, 71000);
-  const uint32_t fourMissing = ALL_MASK & ~0x0fu;
   const uint32_t fiveMissing = ALL_MASK & ~0x1fu;
-  guard.update(fourMissing, 81000);
-  assert(!guard.missingFault(fourMissing));
-  guard.update(fiveMissing, 91000);
-  assert(guard.missingFault(fiveMissing));
+  // Many joints missing in one read (one late servo silences the rest of the sync read) need the same confirmation.
+  for (uint32_t cycle = 1; cycle <= SERVO_MISSING_CONFIRM_CYCLES; ++cycle) {
+    guard.update(fiveMissing, 71000 + cycle * CONTROL_US);
+    assert(guard.missingFault(fiveMissing) == (cycle == SERVO_MISSING_CONFIRM_CYCLES));
+  }
+  guard.update(0, 111000);
+  // Read start times measured on a robot around a joints_missing fault, phase-locked early reads included: two misses
+  // followed by a valid read must not expire the sample; a third miss is what faults.
+  for (const bool recovers : {true, false}) {
+    ServoFeedbackGuard replay;
+    const uint32_t bit = 1u << 7, starts[] = {3639803343u, 3639814031u, 3639825594u, 3639834033u};
+    replay.update(ALL_MASK, starts[0]);
+    for (unsigned cycle = 1; cycle <= 3; ++cycle) {
+      const uint32_t mask = recovers && cycle == 3 ? ALL_MASK : ALL_MASK & ~bit;
+      const uint32_t end = starts[cycle] + SERVO_FEEDBACK_TIMEOUT_US + 500;
+      assert(!replay.expiredMask(end));
+      replay.update(mask, starts[cycle]);
+      assert(replay.missingFault(mask) == (!recovers && cycle == 3));
+    }
+  }
   guard.update(ALL_MASK, UINT32_MAX - 1000);
   assert(!guard.expiredMask(0));
   assert(guard.expiredMask(SERVO_FEEDBACK_MAX_AGE_US) == ALL_MASK);

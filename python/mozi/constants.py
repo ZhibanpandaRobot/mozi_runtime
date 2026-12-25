@@ -275,8 +275,7 @@ RT_THREAD_NAME_PERIOD_S = 5.0
 # Mirror of sketch/mozi_config.h TIMED_TARGET_APPLY_DELAY_US: the MCU writes a fresh timed target at
 # (sample time of the joint feedback it was computed from) + this delay, and drops it if it arrives later.
 POLICY_APPLY_DELAY_S = 0.0  # apply-on-arrival
-SERVO_FEEDBACK_MAX_AGE_S = 0.030  # Keep aligned with MCU SERVO_FEEDBACK_MAX_AGE_US.
-SERVO_MISSING_JOINTS_FAULT_COUNT = 5  # Keep aligned with MCU simultaneous missing-ID limit.
+SERVO_FEEDBACK_MAX_AGE_S = 0.045  # Keep aligned with MCU SERVO_FEEDBACK_MAX_AGE_US.
 POLICY_INFERENCE_THREADS = 1  # Leave CPU time for Bridge callbacks and IMU fusion.
 POLICY_WARMUP_RUNS = 3  # Complete first-run allocation before motion is possible.
 FEEDBACK_TIMEOUT_S = 0.15

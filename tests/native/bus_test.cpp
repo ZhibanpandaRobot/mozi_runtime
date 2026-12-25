@@ -113,12 +113,13 @@ static void testFeedback(FeetechBus& bus) {
     response(MOTOR_IDS[1], {0, 32, 0, 0, 0, 0});  // 8192: far past the encoder end, still online.
     response(MOTOR_IDS[2], {255, 7, 0, 0, 0, 0}, 2);
   };
-  assert(bus.feedback(positions, velocities, currents) == 0b11u && bus.overrangeMask() == 0b10u);
+  // An error status does not take a servo offline: its checksummed sample is used and the status is reported.
+  assert(bus.feedback(positions, velocities, currents) == 0b111u && bus.overrangeMask() == 0b10u);
+  assert(bus.feedbackStatus()[0] == 0 && bus.feedbackStatus()[2] == 2);
   const auto counters = bus.feedbackStats();
   assert(counters.checksumErrors == 1 && counters.deviceErrors == 2);
-  assert(counters.invalidPositions == 0 && counters.duplicateIds == 1);
-  assert(counters.noValidResponse == MOTOR_COUNT - 2 && counters.receiveTimeouts == 1);
-  const auto packetCount = Serial1.packets.size();
+  assert(counters.invalidPositions == 0 && counters.duplicateIds == 2);
+  assert(counters.noValidResponse == MOTOR_COUNT - 3 && counters.receiveTimeouts == 1);
   Serial1.respond = [](const auto&) {
     response(MOTOR_IDS[0], {1, 2, 3}); // Valid checksum, wrong feedback length.
     for (unsigned index = 0; index < MOTOR_COUNT; ++index)
@@ -127,8 +128,37 @@ static void testFeedback(FeetechBus& bus) {
   assert(bus.feedback(positions, velocities, currents) == ALL_MASK);
   assert(bus.feedbackStats().lengthErrors == counters.lengthErrors + 1);
   assert(bus.feedbackStats().receiveTimeouts == counters.receiveTimeouts);
+  // A servo held in overload, overcurrent, overheat or voltage error stays online for as long as it answers.
+  for (const uint8_t status : {uint8_t(1), uint8_t(4), uint8_t(8), uint8_t(32), uint8_t(0x2D)}) {
+    Serial1.respond = [status](const auto&) {
+      for (unsigned index = 0; index < MOTOR_COUNT; ++index)
+        response(MOTOR_IDS[index], {0, 7, 0, 0, 0, 0}, index == 7 ? status : 0);
+    };
+    for (unsigned cycle = 0; cycle < 10; ++cycle) assert(bus.feedback(positions, velocities, currents) == ALL_MASK);
+    assert(bus.feedbackStatus()[7] == status && bus.feedbackStatus()[6] == 0);
+    assert(std::abs(positions[7] - (1792 - SERVO_CENTERS[7]) * 2 * PI_VALUE / 4095 * MOTOR_SIGNS[7]) < 1e-5f);
+  }
+  // With the encoder error bit a small move is used; a jump or an out-of-range value is not.
+  uint16_t encoderRaw = 1800;
+  Serial1.respond = [&encoderRaw](const auto&) {
+    for (unsigned index = 0; index < MOTOR_COUNT; ++index)
+      response(MOTOR_IDS[index], {uint8_t(encoderRaw), uint8_t(encoderRaw >> 8), 0, 0, 0, 0}, index == 7 ? 2 : 0);
+  };
+  assert(bus.feedback(positions, velocities, currents) == ALL_MASK);
+  const float trusted = positions[7];
+  for (const uint16_t bad : {uint16_t(3000), uint16_t(4096), uint16_t(0x8005)}) {
+    encoderRaw = bad;
+    assert(bus.feedback(positions, velocities, currents) == (ALL_MASK & ~(1u << 7)));
+    assert(positions[7] == trusted && bus.feedbackStatus()[7] == 2 && !(bus.overrangeMask() & (1u << 7)));
+  }
+  const auto afterStatus = Serial1.packets.size();
+  Serial1.respond = [](const auto&) {
+    for (unsigned index = 0; index < MOTOR_COUNT; ++index)
+      response(MOTOR_IDS[index], {255, 7, 0, 0, 0, 0});
+  };
+  assert(bus.feedback(positions, velocities, currents) == ALL_MASK && bus.feedbackStatus()[7] == 0);
   // Recovery is read-only: neither EEPROM writes nor zero/midpoint commands are sent.
-  assert(Serial1.packets.size() == packetCount + 1);
+  assert(Serial1.packets.size() == afterStatus + 1);
   assert(Serial1.packets.back()[4] == FeetechBus::SYNC_READ);
   // Bytes already buffered from a previous transaction cannot make an absent ID online.
   response(MOTOR_IDS[0], {255, 7, 0, 0, 0, 0});
@@ -224,7 +254,8 @@ static void testServices(FeetechBus& bus) {
         return;
       }
       uint16_t value = packet[5] == FeetechBus::TORQUE ? torque :
-                       packet[5] == FeetechBus::GOAL ? goal : present;
+                       packet[5] == FeetechBus::GOAL ? goal :
+                       packet[5] == FeetechBus::POSITION_OFFSET ? 0 : present;
       std::vector<uint8_t> bytes = {uint8_t(value)};
       if (packet[6] == 2) bytes.push_back(value >> 8);
       response(packet[2], bytes);
@@ -254,6 +285,7 @@ static void testServices(FeetechBus& bus) {
   assert(!service.advance(bus, held, reply) && torque == 0 && Serial1.packets.size() == settling);
   fakeTime = midSentUs.back() + CAL_MID_SETTLE_US;
   assert(!service.advance(bus, held, reply));  // Verify post-mid position.
+  assert(!service.advance(bus, held, reply));  // The stored offset holds no whole turns: nothing to rewrite.
   assert(!service.advance(bus, held, reply));  // Verify goal before enabling.
   assert(service.advance(bus, held, reply) && held == ALL_MASK && torque == 1 && goal == 2048);
   assert(reply.error == 0 && reply.value == 2048 && reply.sequence == 5);
@@ -343,7 +375,8 @@ static void testCalibrationRetries(FeetechBus& bus) {
     if (packet[4] != FeetechBus::READ_REGISTER) return;
     if (packet[5] == FeetechBus::TORQUE && dropTorqueReads) { --dropTorqueReads; return; }
     if (packet[5] == FeetechBus::PRESENT && mids && dropMidReads) { --dropMidReads; return; }
-    const uint16_t value = packet[5] == FeetechBus::TORQUE ? torque : packet[5] == FeetechBus::GOAL ? goal : 2048;
+    const uint16_t value = packet[5] == FeetechBus::TORQUE ? torque : packet[5] == FeetechBus::GOAL ? goal :
+                           packet[5] == FeetechBus::POSITION_OFFSET ? 0 : 2048;
     std::vector<uint8_t> bytes = {uint8_t(value)};
     if (packet[6] == 2) bytes.push_back(value >> 8);
     response(packet[2], bytes);
@@ -382,6 +415,7 @@ static void testCalibrationRetries(FeetechBus& bus) {
   dropMidReads = 1;
   assert(!service.advance(bus, held, reply) && dropMidReads == 0);  // Lost read, retried next tick.
   assert(!service.advance(bus, held, reply));  // Read again, within tolerance.
+  assert(!service.advance(bus, held, reply));  // Offset read.
   assert(!service.advance(bus, held, reply));  // Hold center.
   assert(service.advance(bus, held, reply) && reply.error == 0 && mids == 1);
   // Other operations keep failing at once.
@@ -776,34 +810,56 @@ static void testScanIds(FeetechBus& bus) {
   Serial1.respond = nullptr;
 }
 
-// Fake servo with an encoder and a sign-magnitude position offset (EEPROM 0x1F): present = encoder - offset,
-// RESET_MID sets offset = encoder - 2048, and a locked EEPROM ignores offset writes.
+// Fake servo with an encoder and a sign-magnitude position offset (EEPROM 0x1F): present = encoder - offset, and a
+// locked EEPROM ignores offset writes.  `encoder` counts whole turns like a powered servo; powerCycle() loses them.
+// How the real servo treats those turns inside is not documented, so the variants ZERO must cope with are switches:
+//   midKeepsTurns  RESET_MID stores the counted turns in the offset (else it drops them first)
+//   bootWraps      after power-up present is reduced to 0..4095 (else it is encoder - offset as it comes)
+//   offsetLimit    larger offsets are stored clamped
+//   wrapsTurn      present is always reduced to 0..4095
 struct FakeOffsetServo {
-  int32_t encoder = 2048, offset = 0;
+  int32_t encoder = 2048, offset = 0, base = 0;
+  bool wrapsTurn = false, midKeepsTurns = true, bootWraps = false;
+  int32_t offsetLimit = 32767;
   std::map<uint8_t, uint8_t> regs = {{0x28, 1}, {0x37, 1}};
   unsigned offsetWrites = 0, mids = 0;
   static int32_t decode(uint16_t raw) { return raw & 0x8000 ? -int32_t(raw & 0x7FFF) : int32_t(raw); }
+  static int32_t oneTurn(int32_t ticks) { return (ticks % 4096 + 4096) % 4096; }
+  int32_t present() const { return wrapsTurn ? oneTurn(encoder - offset) : encoder - offset + base; }
+  void resetMid() {
+    ++mids;
+    if (!midKeepsTurns) encoder = oneTurn(encoder);
+    offset = encoder - 2048;
+    base = 0;
+  }
+  void powerCycle() {
+    encoder = oneTurn(encoder);
+    base = bootWraps ? oneTurn(encoder - offset) - (encoder - offset) : 0;
+    regs[0x28] = 0;
+  }
   void install() {
     Serial1.respond = [this](const auto& sent) {
       checkChecksum(sent);
-      if (sent[4] == FeetechBus::RESET_MID) { ++mids; offset = encoder - 2048; return; }
+      if (sent[4] == FeetechBus::RESET_MID) { resetMid(); return; }
       if (sent[4] == FeetechBus::WRITE_REGISTER) {
         const uint8_t address = sent[5];
         const unsigned count = sent[3] - 3;
         if (address == FeetechBus::POSITION_OFFSET) {
           ++offsetWrites;
-          if (!regs[0x37]) offset = decode(uint16_t(sent[6] | sent[7] << 8));
+          if (!regs[0x37]) offset = std::clamp(decode(uint16_t(sent[6] | sent[7] << 8)), -offsetLimit, offsetLimit);
           return;
         }
         for (unsigned byte = 0; byte < count; ++byte) regs[address + byte] = sent[6 + byte];
+        // Torque never comes on with the goal away from the present position: that would swing the joint round.
+        if (address == 0x28 && regs[0x28] == 1) assert(abs(present() - int32_t(goal())) <= CAL_CENTER_TOLERANCE);
       }
       if (sent[4] == FeetechBus::READ_REGISTER) {
         // Present position is sign-magnitude like the offset (bit 15 = negative).
-        const int32_t signedPresent = encoder - offset;
-        const uint16_t present = signedPresent < 0 ? uint16_t(SERVO_POSITION_SIGN | -signedPresent) : uint16_t(signedPresent);
+        const int32_t signedPresent = present();
+        const uint16_t word = signedPresent < 0 ? uint16_t(SERVO_POSITION_SIGN | -signedPresent) : uint16_t(signedPresent);
         const uint16_t encoded = FeetechBus::encodeOffset(offset);
         std::vector<uint8_t> payload;
-        if (sent[5] == FeetechBus::PRESENT) payload = {uint8_t(present), uint8_t(present >> 8)};
+        if (sent[5] == FeetechBus::PRESENT) payload = {uint8_t(word), uint8_t(word >> 8)};
         else if (sent[5] == FeetechBus::POSITION_OFFSET) payload = {uint8_t(encoded), uint8_t(encoded >> 8)};
         else for (unsigned byte = 0; byte < sent[6]; ++byte) payload.push_back(regs[sent[5] + byte]);
         payload.resize(sent[6]);
@@ -890,16 +946,36 @@ static void testShiftedZero(FeetechBus& bus) {
     assert(center.error == 0 && center.value == zero && servo.goal() == zero && servo.mids == 1 &&
            servo.offsetWrites == 1 && held == (1u << index));
   }
-  // An offset beyond half a turn is refused before any EEPROM unlock; the joint is left released.
-  for (const auto& [index, encoder] : {std::pair<uint8_t, int32_t>{LEFT_SHOULDER_PITCH_INDEX, 3700},
-                                       std::pair<uint8_t, int32_t>{RIGHT_SHOULDER_PITCH_INDEX, 400}}) {
+  // Measured on a left shoulder pitch joint: encoder 3884 at the zero needs offset +2348, above the documented 2047.  A
+  // servo that stores it is zeroed at once; one that clamps it gets the whole-turn equivalent -1748.
+  for (const bool clamps : {false, true}) {
     FakeOffsetServo servo;
-    servo.encoder = encoder;
+    servo.encoder = 3884;
+    servo.wrapsTurn = clamps;
+    if (clamps) servo.offsetLimit = SERVO_OFFSET_MAX;
+    servo.install();
+    uint32_t held = 0;
+    const ReplyPacket reply = runJointService(bus, service, ZERO, LEFT_SHOULDER_PITCH_INDEX, held);
+    assert(reply.error == 0 && reply.value == 1536 && held == (1u << LEFT_SHOULDER_PITCH_INDEX) && servo.goal() == 1536);
+    assert(servo.offset == (clamps ? 2348 - 4096 : 2348) && servo.offsetWrites == (clamps ? 2 : 1) && servo.regs[0x37] == 1);
+  }
+  // A clamping servo that counts turns reads the equivalent one turn away until it is powered up again: the right
+  // offset is stored, the joint stays released and the reply asks for the power cycle.  CENTER must not drive it.
+  {
+    FakeOffsetServo servo;
+    servo.encoder = 3884;
+    servo.offsetLimit = SERVO_OFFSET_MAX;
+    servo.bootWraps = true;
     servo.install();
     uint32_t held = ALL_MASK;
-    const ReplyPacket reply = runJointService(bus, service, ZERO, index, held);
-    assert(reply.error == SERVICE_OFFSET_RANGE && reply.value == encoder - int32_t(calZeroPosition(index)));
-    assert(servo.offsetWrites == 0 && servo.regs[0x37] == 1 && servo.regs[0x28] == 0 && held == (ALL_MASK & ~(1u << index)));
+    const ReplyPacket reply = runJointService(bus, service, ZERO, LEFT_SHOULDER_PITCH_INDEX, held);
+    assert(reply.error == SERVICE_ZERO_POWER_CYCLE && reply.value == 1536 + 4096 && servo.offset == 2348 - 4096);
+    assert(servo.regs[0x37] == 1 && servo.regs[0x28] == 0 && held == (ALL_MASK & ~(1u << LEFT_SHOULDER_PITCH_INDEX)));
+    const ReplyPacket center = runJointService(bus, service, CENTER, LEFT_SHOULDER_PITCH_INDEX, held);
+    assert(center.error == SERVICE_ZERO_POWER_CYCLE && servo.regs[0x28] == 0);
+    servo.powerCycle();
+    assert(servo.present() == 1536);
+    assert(runJointService(bus, service, CENTER, LEFT_SHOULDER_PITCH_INDEX, held).error == 0 && servo.regs[0x28] == 1);
   }
   // A write the servo ignores (EEPROM stayed locked) fails verification; nothing is torqued.
   {
@@ -914,6 +990,20 @@ static void testShiftedZero(FeetechBus& bus) {
     const ReplyPacket reply = runJointService(bus, service, ZERO, LEFT_SHOULDER_PITCH_INDEX, held);
     assert(reply.error == SERVICE_OFFSET_VERIFY_FAILED && servo.offsetWrites == 1 && servo.regs[0x28] == 0 && held == 0);
     assert(servo.regs[0x37] == 1);
+  }
+  // A joint pushed while its offset is being written is zeroed again after the retry interval, at its new angle.
+  {
+    FakeOffsetServo servo;
+    servo.encoder = 3175;
+    servo.install();
+    Serial1.respond = [&servo, inner = Serial1.respond](const auto& sent) {
+      inner(sent);
+      if (sent[4] == FeetechBus::WRITE_REGISTER && sent[5] == FeetechBus::POSITION_OFFSET && servo.offsetWrites == 1) servo.encoder += 200;
+    };
+    uint32_t held = 0;
+    const uint32_t started = fakeTime;
+    const ReplyPacket reply = runJointService(bus, service, ZERO, LEFT_SHOULDER_PITCH_INDEX, held);
+    assert(reply.error == 0 && servo.mids == 2 && servo.offset == 3375 - 1536 && fakeTime - started >= CAL_MID_INTERVAL_US);
   }
   // After 2^31 us of MCU uptime a ZERO must still run its first RESET_MID (it used to wait forever).
   {
@@ -934,6 +1024,53 @@ static void testShiftedZero(FeetechBus& bus) {
     const ReplyPacket reply = runJointService(bus, service, ZERO, 0, held);
     assert(reply.error == 0 && reply.value == CAL_HOLD_POS && servo.offsetWrites == 0 && servo.offset == 2900 - 2048);
   }
+  Serial1.respond = nullptr;
+}
+
+// ZERO works from any shaft angle and after any number of turns, whatever the servo does with the turns it counted.
+// Every run ends zeroed and held, or released with the right offset stored and a request for a power cycle; the zero
+// must also survive the next power-up (an offset that contains counted turns would not).
+static void testZeroAfterTurns(FeetechBus& bus) {
+  ServoService service;
+  unsigned immediate = 0, afterPowerCycle = 0;
+  std::vector<int32_t> angles = {0, 1, 511, 512, 2047, 2048, 3583, 3584, 3585, 4094, 4095};
+  for (int32_t angle = 37; angle < 4096; angle += 173) angles.push_back(angle);
+  for (const uint8_t index : {uint8_t(0), uint8_t(LEFT_SHOULDER_PITCH_INDEX), uint8_t(RIGHT_SHOULDER_PITCH_INDEX)})
+    for (int32_t turns = -5; turns <= 5; ++turns)
+      for (const int32_t angle : angles)
+        for (unsigned variant = 0; variant < 16; ++variant) {
+          FakeOffsetServo servo;
+          servo.encoder = angle + turns * 4096;
+          servo.offset = -300;  // Whatever an earlier zero left behind.
+          servo.midKeepsTurns = variant & 1;
+          servo.bootWraps = variant & 2;
+          servo.wrapsTurn = variant & 4;
+          if (variant & 8) servo.offsetLimit = SERVO_OFFSET_MAX;
+          servo.install();
+          uint32_t held = 0;
+          const int32_t zero = calZeroPosition(index);
+          const uint32_t started = fakeTime;
+          const ReplyPacket reply = runJointService(bus, service, ZERO, index, held);
+          // Turns are taken out by calculation, not by zeroing again.
+          assert(servo.mids == 1 && fakeTime - started < CAL_MID_INTERVAL_US);
+          assert(servo.regs[0x37] == 1 && servo.offsetWrites <= 2);
+          if (reply.error == 0) {
+            ++immediate;
+            assert(abs(servo.present() - zero) <= 1 && servo.goal() == zero && servo.regs[0x28] == 1 && held == (1u << index));
+          } else {
+            ++afterPowerCycle;
+            assert(reply.error == SERVICE_ZERO_POWER_CYCLE && servo.regs[0x28] == 0 && held == 0);
+            // Only turns the servo still counts, or a range it cannot store, may ask for a power cycle.
+            assert((turns && servo.midKeepsTurns) || abs(angle - zero) > servo.offsetLimit);
+          }
+          servo.powerCycle();
+          // A servo that neither stores the offset nor reduces the reading cannot hold this zero; it stays out of range,
+          // which blocks arming.  Half a turn is stored one step short.
+          if (abs(angle - zero) > servo.offsetLimit + 1 && !servo.wrapsTurn && !servo.bootWraps)
+            assert(!FeetechBus::inEncoderRange(servo.present()));
+          else assert(abs(servo.present() - zero) <= 1);
+        }
+  assert(immediate > afterPowerCycle && afterPowerCycle > 0);
   Serial1.respond = nullptr;
 }
 
@@ -982,6 +1119,7 @@ int main() {
   testScanIds(bus);
   testOverrangeZero(bus);
   testShiftedZero(bus);
+  testZeroAfterTurns(bus);
   testMotorSigns(bus);
   testMessagePackTags();
   const uint8_t message[] = {0x93, 0x02, 0xA1, 'x', 0x91, 0xC4, 0x02, 0xFF, 0xFD};

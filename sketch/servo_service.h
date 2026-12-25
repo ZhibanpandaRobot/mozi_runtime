@@ -9,9 +9,12 @@
 // failed idempotent bus step (lost reply or readback) on the next ticks before reporting an error.
 //
 // Per-operation stage sequences (each stage runs on its own control tick):
-//   ZERO          PREPARE -> PROBE -> DISABLE_TORQUE -> RESET_MID [-> OFFSET_*] -> HOLD_CENTER -> ENABLE_TORQUE (held)
-//                 OFFSET_* only for a shifted mid (SERVO_MID_SHIFT, shoulder pitch): read the offset RESET_MID
-//                 wrote, unlock EEPROM, write offset + (present - zero raw), relock, verify offset and position.
+//   ZERO          PREPARE -> PROBE -> DISABLE_TORQUE -> RESET_MID -> VERIFY_MID -> OFFSET_READ [-> OFFSET_*]
+//                 -> HOLD_CENTER -> ENABLE_TORQUE (held)
+//                 A joint that moved off its zero before torque-on goes back to RESET_MID (see retryZero).
+//                 OFFSET_READ finds the shaft angle without the turns the servo counted; when the offset RESET_MID
+//                 wrote is not the one that puts this angle at the joint's zero raw (shoulder pitch: shifted mid;
+//                 any joint: a servo turned by whole turns), OFFSET_* unlock EEPROM, write it, relock and verify.
 //   CENTER        PREPARE -> PROBE -> DISABLE_TORQUE -> HOLD_CENTER -> ENABLE_TORQUE                (held)
 //                 Both hold calZeroPosition(index): raw 2048, or the shifted zero raw for shoulder pitch.
 //   JOINT_ENABLE  PREPARE -> PROBE -> HOLD_PRESENT -> ENABLE_TORQUE                                 (held)
@@ -46,6 +49,7 @@ class ServoService {
     gainReadRetries = 0;
     probes = 0;
     unlocked = false;
+    offsetWrapped = false;
     lockId = MOTOR_IDS[request.index];
     scanId = static_cast<uint8_t>(request.value);
     scanFlags = 0;
@@ -100,6 +104,10 @@ class ServoService {
       }
       if (operation.operation == JOINT_ENABLE && !FeetechBus::inEncoderRange(reply.value))
         return fail(reply, SERVICE_OUT_OF_RANGE);
+      // A whole turn away from the zero is a turn the servo still counts, not a position the joint can be driven from.
+      if (operation.operation == CENTER &&
+          abs(reply.value - int32_t(calZeroPosition(operation.index))) > SERVO_TURN_STEPS * 3 / 4)
+        return fail(reply, SERVICE_ZERO_POWER_CYCLE);
       presentPosition = static_cast<uint16_t>(reply.value);
       stage = operation.operation == JOINT_ENABLE ? HOLD_PRESENT : DISABLE_TORQUE;
       return false;
@@ -130,9 +138,10 @@ class ServoService {
     }
     if (stage == VERIFY_MID) {
       if (!readPresent(bus, id, reply.value)) return retryOrFail(reply, SERVICE_MID_READ_FAILED);
-      if (abs(reply.value - int32_t(CAL_HOLD_POS)) > CAL_CENTER_TOLERANCE) return retryZero(reply);
+      // Whole turns are not a zero error; OFFSET_READ takes them out.
+      if (abs(turnRemainder(reply.value - int32_t(CAL_HOLD_POS))) > CAL_CENTER_TOLERANCE) return retryZero(reply);
       midPosition = reply.value;
-      stage = SERVO_MID_SHIFT[operation.index] ? OFFSET_READ : HOLD_CENTER;
+      stage = OFFSET_READ;
       return false;
     }
     if (stage >= OFFSET_READ && stage <= OFFSET_VERIFY) return advanceOffset(bus, id, reply);
@@ -168,22 +177,38 @@ class ServoService {
   uint8_t lockId = 0;  // Bus ID to relock after a failed EEPROM write (changes to the new ID after an ID write).
   uint16_t presentPosition = 0;  // JOINT_ENABLE: raw position read in PROBE, used as the hold goal.
   int32_t midPosition = 0;  // ZERO: position read back after RESET_MID (within tolerance of CAL_HOLD_POS).
-  int32_t targetOffset = 0;  // ZERO of a shifted joint: offset register value that puts model 0 at its zero raw.
+  int32_t targetOffset = 0;  // ZERO: offset register value that puts the joint's zero at its zero raw.
+  bool offsetWrapped = false;  // ZERO: targetOffset already is the whole-turn equivalent inside the documented range.
   bool unlocked = false;
 
-  // ZERO of a joint with SERVO_MID_SHIFT: the joint stands at its mechanical zero and RESET_MID made it read
-  // midPosition.  present = encoder - offset, so offset += midPosition - zero raw makes it read calZeroPosition.
-  // EEPROM is written once; the joint is still torque-off and goes on to HOLD_CENTER on success.
+  // Ticks reduced to the nearest whole turn: 0 = the same shaft angle.
+  static int32_t turnRemainder(int32_t ticks) {
+    const int32_t half = SERVO_TURN_STEPS / 2;
+    return ((ticks + half) % SERVO_TURN_STEPS + SERVO_TURN_STEPS) % SERVO_TURN_STEPS - half;
+  }
+
+  // ZERO: the joint stands at its mechanical zero, torque off, and RESET_MID made it read midPosition.
+  //   present = encoder - offset (measured), and a powered servo counts whole turns, so encoder = offset + midPosition
+  //   may lie any number of turns outside one encoder turn.  Those turns are lost at power-off: an offset that contains
+  //   them reads whole turns off after the next power-up.  The offset is therefore computed from the shaft angle alone:
+  //   (encoder within 0..4095) - zero raw.  It is written only when it differs from what RESET_MID stored.
+  // The result can exceed the documented register range (SERVO_OFFSET_MAX) by up to 512 steps.  If the servo does not
+  // take it, the whole-turn equivalent inside the range is written instead.
+  // OFFSET_VERIFY torques the joint only if it reads its zero raw exactly.  A reading whole turns away means the stored
+  // offset is right but the servo still counts old turns: driving it would turn the joint all the way round, so the
+  // request ends with SERVICE_ZERO_POWER_CYCLE and the joint stays released.
   bool advanceOffset(FeetechBus& bus, uint8_t id, ReplyPacket& reply) {
+    const int32_t zero = calZeroPosition(operation.index);
     if (stage == OFFSET_READ) {
       int32_t offset = 0;
       if (!bus.readOffset(id, offset)) return retryOrFail(reply, SERVICE_MID_READ_FAILED);
-      targetOffset = offset + midPosition - int32_t(calZeroPosition(operation.index));
-      if (abs(targetOffset) > SERVO_OFFSET_MAX) {
-        reply.value = targetOffset;
-        return fail(reply, SERVICE_OFFSET_RANGE);
-      }
-      stage = OFFSET_UNLOCK;
+      const int32_t encoder = ((offset + midPosition) % SERVO_TURN_STEPS + SERVO_TURN_STEPS) % SERVO_TURN_STEPS;
+      targetOffset = encoder - zero;
+      // Exactly half a turn: one step less is inside the documented range on the same side.
+      if (abs(targetOffset) == SERVO_OFFSET_MAX + 1) targetOffset += targetOffset > 0 ? -1 : 1;
+      const bool stored = abs(targetOffset - offset) <= CAL_CENTER_TOLERANCE &&
+                          abs(midPosition - zero) <= CAL_CENTER_TOLERANCE;
+      stage = stored ? HOLD_CENTER : OFFSET_UNLOCK;
       return false;
     }
     if (stage == OFFSET_UNLOCK) {
@@ -205,10 +230,22 @@ class ServoService {
       return false;
     }
     int32_t offset = 0;
-    if (!bus.readOffset(id, offset) || offset != targetOffset) {
-      return retryOrFail(reply, SERVICE_OFFSET_VERIFY_FAILED);
+    if (!bus.readOffset(id, offset) || !readPresent(bus, id, reply.value)) return retryOrFail(reply, SERVICE_OFFSET_VERIFY_FAILED);
+    if (offset == targetOffset && abs(reply.value - zero) <= CAL_CENTER_TOLERANCE) {
+      stage = HOLD_CENTER;
+      return false;
     }
-    stage = HOLD_CENTER;
+    if (attemptLeft()) return false;  // The servo may still be applying the write.
+    if (offset == targetOffset && abs(turnRemainder(reply.value - zero)) <= CAL_CENTER_TOLERANCE)
+      return fail(reply, SERVICE_ZERO_POWER_CYCLE);
+    if (offsetWrapped || abs(targetOffset) <= SERVO_OFFSET_MAX) {
+      // Stored but not at the zero: the released joint moved after RESET_MID; zero it again.
+      return offset == targetOffset ? retryZero(reply) : fail(reply, SERVICE_OFFSET_VERIFY_FAILED);
+    }
+    targetOffset += targetOffset > 0 ? -SERVO_TURN_STEPS : SERVO_TURN_STEPS;
+    offsetWrapped = true;
+    attemptStage = -1;
+    stage = OFFSET_UNLOCK;
     return false;
   }
 
@@ -383,6 +420,7 @@ class ServoService {
     if (zeroRetries == CAL_ZERO_MAX_RETRIES) return fail(reply, SERVICE_ZERO_TIMEOUT);
     ++zeroRetries;
     attemptStage = -1;
+    offsetWrapped = false;
     nextUs = lastMidUs + CAL_MID_INTERVAL_US;
     stage = RESET_MID;
     return false;
@@ -396,11 +434,12 @@ class ServoService {
   // ZERO / CENTER: an idempotent bus step that failed stays in its stage and runs again on the next tick,
   // CAL_STAGE_ATTEMPTS times in all, before the request fails.  Other operations fail at once, as before.
   bool retryOrFail(ReplyPacket& reply, uint16_t error) {
-    if (operation.operation == ZERO || operation.operation == CENTER) {
-      if (attemptStage != int(stage)) { attemptStage = int(stage); attempts = 0; }
-      if (++attempts < CAL_STAGE_ATTEMPTS) return false;
-    }
+    if ((operation.operation == ZERO || operation.operation == CENTER) && attemptLeft()) return false;
     return fail(reply, error);
+  }
+  bool attemptLeft() {
+    if (attemptStage != int(stage)) { attemptStage = int(stage); attempts = 0; }
+    return ++attempts < CAL_STAGE_ATTEMPTS;
   }
  public:
   // Best-effort relock after a failed or cancelled gain / ID write; the caller owns the bus.

@@ -2,7 +2,7 @@
 
 from mozi import wire
 from mozi.constants import (FEEDBACK_TIMEOUT_S, IMU_TIMEOUT_S, SERVO_FEEDBACK_MAX_AGE_S,
-                            MILLISECONDS_PER_SECOND, SERVO_MISSING_JOINTS_FAULT_COUNT)
+                            MILLISECONDS_PER_SECOND)
 
 
 _HEALTHY_REQUIRED_FLAGS = wire.BRIDGE_OK | wire.IMU_OK | wire.HARDWARE_READY
@@ -27,7 +27,7 @@ def health_blockers(feedback, received_at, imu_received_at, fusion_ready, now, *
     degraded_usable = (running and feedback.flags & wire.FEEDBACK_DEGRADED and
                        feedback.flags & wire.ENABLED and not feedback.flags & (wire.FAULT | wire.CALIBRATING) and
                        not feedback.mask & ~wire.ALL_MASK and
-                       0 < (wire.ALL_MASK & ~feedback.mask).bit_count() < SERVO_MISSING_JOINTS_FAULT_COUNT and
+                       feedback.mask != wire.ALL_MASK and
                        degraded_age > 0 and 0 <= now - received_at and
                        degraded_age / MILLISECONDS_PER_SECOND + now - received_at
                        < SERVO_FEEDBACK_MAX_AGE_S)

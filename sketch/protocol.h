@@ -21,9 +21,10 @@ constexpr unsigned LATENCY_CONFIG_BYTES = 12, LATENCY_HEADER_BYTES = 24, LATENCY
 // LatencyHeader.flags: recording active; stopped and this batch is the final one (drained).
 constexpr uint32_t LATENCY_FLAG_ACTIVE = 1, LATENCY_FLAG_DRAINED = 2;
 // Hardware telemetry and RAM-only live gain channels (python/mozi/wire.py TELEMETRY_MAGIC / LIVE_GAINS_MAGIC).
-// Telemetry v3 (MZH3) adds the active joint direction mask and whether the host has set it since the bridge connected.
-constexpr char TELEMETRY_MAGIC[] = "MZH3", LIVE_GAINS_MAGIC[] = "MZG1";
-constexpr unsigned TELEMETRY_BYTES = 238, LIVE_GAINS_BYTES = 46;
+// Telemetry v3 (MZH3) adds the active joint direction mask and whether the host has set it since the bridge connected;
+// v4 (MZH4) adds the servo error status bytes of the feedback replies.
+constexpr char TELEMETRY_MAGIC[] = "MZH4", LIVE_GAINS_MAGIC[] = "MZG1";
+constexpr unsigned TELEMETRY_BYTES = 314, LIVE_GAINS_BYTES = 46;
 // Per-robot joint directions from the host (python/mozi/wire.py MOTOR_SIGNS_MAGIC): see validNegativeSignMask.
 constexpr char MOTOR_SIGNS_MAGIC[] = "MZD1";
 constexpr unsigned MOTOR_SIGNS_BYTES = 12;
@@ -38,10 +39,9 @@ enum ServiceError : uint16_t {
   // or the servo does not answer at the target ID with that ID in its register after the write.
   SERVICE_ID_CONFLICT = 15, SERVICE_ID_UNLOCK_FAILED = 16, SERVICE_ID_LOCK_FAILED = 17,
   SERVICE_ID_VERIFY_FAILED = 18,
-  // ZERO of a joint with a shifted mid (shoulder pitch): the offset the shift needs exceeds the register range
-  // (nothing written), EEPROM unlock / relock failed, or position / offset readback after the write mismatches.
-  SERVICE_OFFSET_RANGE = 19, SERVICE_OFFSET_UNLOCK_FAILED = 20, SERVICE_OFFSET_LOCK_FAILED = 21,
-  SERVICE_OFFSET_VERIFY_FAILED = 22,
+  // ZERO that rewrites the position offset (shoulder pitch, or a servo turned by whole turns): EEPROM unlock / relock
+  // failed, or position / offset readback after the write mismatches.  19 is retired (offset out of register range).
+  SERVICE_OFFSET_UNLOCK_FAILED = 20, SERVICE_OFFSET_LOCK_FAILED = 21, SERVICE_OFFSET_VERIFY_FAILED = 22,
   // JOINT_ENABLE of a joint whose present position is outside the encoder range 0..4095 (zero it first).
   SERVICE_OUT_OF_RANGE = 23,
   // SET_SERVO_ID: more than one servo answers at the source ID; the bus cannot address one of them, so nothing is
@@ -50,7 +50,10 @@ enum ServiceError : uint16_t {
   // The MCU faulted while the request ran (e.g. a held joint lost feedback): every joint was released and the
   // request stopped where it was.  The fault stays latched until disarm; read the MCU diagnostic for its cause.
   SERVICE_ABORTED_FAULT = 26,  // 25 is reserved.
-  SERVICE_ZERO_TIMEOUT = 27  // The initial zero and three spaced rewrites failed position verification.
+  SERVICE_ZERO_TIMEOUT = 27,  // The initial zero and three spaced rewrites failed position verification.
+  // ZERO stored the right offset, but the servo still counts whole turns made since power-up and reads that many turns
+  // away (also: CENTER of such a joint).  The joint stays released; it reads its zero after a servo power cycle.
+  SERVICE_ZERO_POWER_CYCLE = 28
 };
 
 // V2 wire values describe device execution; legacy names remain source-compatible.
@@ -144,6 +147,9 @@ struct TelemetryPacket {
   int16_t loadPermille[MOTOR_COUNT];
   float targets[MOTOR_COUNT];  // Last goal written to the bus (encoder frame), for the web view.
   uint32_t negativeSigns;  // Active direction mask: bit i set = joint i has sign -1.
+  // Servo error status bits: since the last 1 Hz report, since boot, and feedback replies with any bit set (saturating).
+  uint8_t statusRecent[MOTOR_COUNT], statusSeen[MOTOR_COUNT];
+  uint16_t statusCount[MOTOR_COUNT];
 };
 struct LiveGainsPacket {
   char magic[MAGIC_BYTES];

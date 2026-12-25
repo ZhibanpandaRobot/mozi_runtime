@@ -5,7 +5,7 @@ import math
 import struct
 
 from mozi.constants import (MOTOR_TO_ID, GAIN_PROFILE_DEFAULT, GAIN_PROFILE_WALK, UINT32_MASK, UINT32_HALF_RANGE,
-                            SPATIAL_AXES, SERVO_MISSING_JOINTS_FAULT_COUNT, JOINT_ZERO_OFFSET_RAD,
+                            SPATIAL_AXES, JOINT_ZERO_OFFSET_RAD,
                             HOST_MOTOR_SIGN_OVERRIDE, SERVO_MAX_DEVICE_ID)
 
 # Command-packet gain profiles the MCU accepts (sketch.ino validates the same set).
@@ -180,10 +180,13 @@ DIAGNOSTIC_FIELDS = ("fault_count", "fault_us", "fault_command_sequence", "fault
                      "rejected_sequence", "rejection_reasons", "commission_index", "bridge_reconnects")
 DIAGNOSTIC = struct.Struct(f"<{MAGIC_BYTES}s{len(DIAGNOSTIC_FIELDS)}I")
 # Additive hardware telemetry & RAM-only per-policy gain channels (MZH2 also carries the applied targets that state v3
-# dropped; MZH3 adds the active joint direction mask and whether the host set it, sketch/protocol.h TelemetryPacket).
-TELEMETRY_MAGIC = b"MZH3"
+# dropped; MZH3 adds the active joint direction mask and whether the host set it; MZH4 adds the servo error status
+# bytes, sketch/protocol.h TelemetryPacket).
+TELEMETRY_MAGIC = b"MZH4"
 TELEMETRY_BYTE_FIELDS = 6  # eeprom_p, eeprom_d, live_p, live_d, voltage, temperature (one byte per joint each).
-TELEMETRY = struct.Struct(f"<{MAGIC_BYTES}sBB{TELEMETRY_BYTE_FIELDS * COUNT}B{COUNT}h{COUNT}fI")
+TELEMETRY = struct.Struct(f"<{MAGIC_BYTES}sBB{TELEMETRY_BYTE_FIELDS * COUNT}B{COUNT}h{COUNT}fI{2 * COUNT}B{COUNT}H")
+# Error status bits of a servo reply (Feetech STS memory table 0x41).  The servo answered: they warn, never disarm.
+SERVO_STATUS_NAMES = {1: "voltage", 2: "encoder", 4: "overheat", 8: "overcurrent", 32: "overload"}
 # Per-robot joint directions (sketch/protocol.h MotorSignsPacket): bit i set = joint i (Bridge order) has sign -1.
 MOTOR_SIGNS_MAGIC = b"MZD1"
 MOTOR_SIGNS = struct.Struct(f"<{MAGIC_BYTES}sII")
@@ -192,6 +195,11 @@ LIVE_GAINS = struct.Struct(f"<{MAGIC_BYTES}sI{2 * COUNT}B")
 TELEMETRY_DECI_SCALE = 10.0  # Voltage (0.1 V) and load (0.1 %) raw units per display unit.
 TELEMETRY_LOAD_RAW_MAX = 1000  # |load| raw limit (100.0 %).
 GAIN_BYTE_MAX = 255  # Live-gain byte range; D = 255 keeps the EEPROM D.
+
+
+def servo_status_names(status):
+    """Names of the set servo error status bits; undocumented bits stay visible as bitN."""
+    return [SERVO_STATUS_NAMES.get(1 << bit, f"bit{bit}") for bit in range(8) if status >> bit & 1]
 
 
 def decode_telemetry(payload):
@@ -211,7 +219,10 @@ def decode_telemetry(payload):
     temp_raw = values[off:off + COUNT]; off += COUNT
     load_raw = values[off:off + COUNT]; off += COUNT
     targets = values[off:off + COUNT]; off += COUNT
-    negative_signs = values[off]
+    negative_signs = values[off]; off += 1
+    status_recent = values[off:off + COUNT]; off += COUNT
+    status_seen = values[off:off + COUNT]; off += COUNT
+    status_count = values[off:off + COUNT]
     if negative_signs & ~ALL_MASK:
         raise ValueError("Invalid telemetry sign mask")
     if any(abs(v) > TELEMETRY_LOAD_RAW_MAX for v in load_raw):
@@ -230,6 +241,10 @@ def decode_telemetry(payload):
         "targets_rad": decode_joint_positions(targets),
         "signs_set": bool(signs_set),
         "negative_signs": negative_signs,
+        # Joints whose servo answered with an error status since the MCU booted; "recent" = during the last second.
+        "servo_errors": [{"id": _MOTOR_IDS[index], "recent": servo_status_names(status_recent[index]),
+                          "seen": servo_status_names(status_seen[index]), "count": status_count[index]}
+                         for index in range(COUNT) if status_seen[index]],
     }
 
 
@@ -359,7 +374,7 @@ def decode_state(payload):
     if (magic != STATE_MAGIC or version != STATE_VERSION or flags & ~KNOWN_FLAGS or
             (not degraded and reserved) or
             (degraded and (not reserved or not flags & ENABLED or flags & (FAULT | CALIBRATING) or
-                           not 0 < (ALL_MASK & ~mask).bit_count() < SERVO_MISSING_JOINTS_FAULT_COUNT))):
+                           not ALL_MASK & ~mask))):
         raise ValueError("Invalid state header")
     floats = values[STATE_FLOAT_OFFSET:]
     if mask & ~ALL_MASK or overrange & ~mask or (not math.isfinite(sum(floats)) and not all(math.isfinite(v) for v in floats)):

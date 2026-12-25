@@ -33,13 +33,12 @@ def test_degraded_state_requires_matching_mask_flags_and_age():
     values[3] = 12
     decoded = wire.decode_state(wire.STATE.pack(*values))
     assert decoded.degraded_age_ms == 12 and decoded.mask == wire.ALL_MASK ^ 1
-    values[8] = wire.ALL_MASK ^ 0x0f
+    values[8] = wire.ALL_MASK ^ 0x1f
     assert wire.decode_state(wire.STATE.pack(*values)).mask == values[8]
     for flags, age, mask in ((values[2], 0, values[8]),
                              (values[2] | wire.FAULT, 12, values[8]),
                              (values[2] & ~wire.ENABLED, 12, values[8]),
                              (values[2], 12, wire.ALL_MASK),
-                             (values[2], 12, wire.ALL_MASK ^ 0x1f),
                              (values[2] & ~wire.FEEDBACK_DEGRADED, 12, values[8])):
         invalid = values.copy()
         invalid[2], invalid[3], invalid[8] = flags, age, mask

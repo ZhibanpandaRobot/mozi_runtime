@@ -45,9 +45,8 @@ def test_thresholds_match_firmware_and_host():
         return int(re.search(rf"constexpr \w+ {name} = (\d+);", config).group(1))
 
     assert fault_report.SERVO_MISSING_CONFIRM_CYCLES == firmware("SERVO_MISSING_CONFIRM_CYCLES")
-    assert fault_report.SERVO_MISSING_JOINTS_FAULT_COUNT == firmware("SERVO_MISSING_JOINTS_FAULT_COUNT")
-    assert fault_report.SERVO_MISSING_JOINTS_FAULT_COUNT == constants.SERVO_MISSING_JOINTS_FAULT_COUNT
     assert fault_report.SERVO_FEEDBACK_MAX_AGE_MS * 1000 == firmware("SERVO_FEEDBACK_MAX_AGE_US")
+    assert fault_report.SERVO_FEEDBACK_MAX_AGE_MS == round(constants.SERVO_FEEDBACK_MAX_AGE_S * 1000)
     assert fault_report.HOST_STALE_MS * 1000 == firmware("HOST_STALE_US")
     assert fault_report.IMU_STALE_MS * 1000 == firmware("IMU_STALE_US")
 
@@ -98,6 +97,16 @@ def test_host_blockers_and_other_faults():
     assert "brownout" in text(restarted)
     healthy = fault_report.analyze(export(fault="", fault_details={}, mode="hold"), "en")
     assert titles(healthy, "fault") == []
+
+
+def test_servo_error_status_is_not_blamed_on_the_cable():
+    errors = [{"id": 21, "recent": [], "seen": ["overload"], "count": 25}]
+    findings = fault_report.analyze(export(fault="", fault_details={}, mode="hold", servo_errors=errors), "en")
+    assert titles(findings, "warn") == ["Servos reported an error status (does not disarm)"]
+    assert "ID 21 right_hip_roll answered with an error status: overload, 25 frames" in text(findings)
+    # Firmware without the status bytes counted such replies as missing.
+    old = {"counters": {"no_valid_response": 26, "checksum_errors": 1, "device_errors": 25}}
+    assert "counted them as missing" in text(fault_report.analyze(export(servo_diagnostic=old), "en"))
 
 
 def test_low_voltage_and_heat_are_reported():

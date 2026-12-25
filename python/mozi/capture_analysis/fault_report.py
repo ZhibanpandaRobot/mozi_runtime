@@ -12,12 +12,12 @@ import sys
 
 # Keep aligned with sketch/mozi_config.h and python/mozi/constants.py (tests/test_fault_report.py checks it).
 SERVO_MISSING_CONFIRM_CYCLES = 3
-SERVO_MISSING_JOINTS_FAULT_COUNT = 5
-SERVO_FEEDBACK_MAX_AGE_MS = 30
+SERVO_FEEDBACK_MAX_AGE_MS = 45
 HOST_STALE_MS = 150
 IMU_STALE_MS = 500
 FEEDBACK_HZ = 100  # MCU state packets per second; servo_missing_counts counts these frames.
 # Report thresholds.
+MANY_JOINTS_OFFLINE = 5  # This many on several limbs: suspect the whole bus or the power supply.
 MISSING_NOTABLE_FRAMES = 20  # 0.2 s of lost feedback in total.
 MISSING_TOGETHER_RATIO = 0.1  # Counts within 10 % of each other: the joints dropped out together.
 LOAD_SATURATED_PCT = 95
@@ -164,6 +164,29 @@ def wiring_checks(report, moving_joint=None):
     return checks
 
 
+SERVO_ERROR_ZH = {"voltage": "电压异常", "encoder": "编码器异常", "overheat": "过温", "overcurrent": "过流", "overload": "过载"}
+
+
+def servo_error_lines(errors, report, joints):
+    return [report.t(f"{joints.label(entry['id'])} 应答时报过错：{'、'.join(SERVO_ERROR_ZH.get(n, n) for n in entry['seen'])}，共 {entry['count']} 帧。",
+                     f"{joints.label(entry['id'])} answered with an error status: {', '.join(entry['seen'])}, {entry['count']} frames.")
+            for entry in errors]
+
+
+def analyze_servo_errors(data, report, joints):
+    """Error statuses in valid servo replies: overload, heat or supply, not the bus wiring."""
+    t = report.t
+    errors = data.get("servo_errors") or []
+    if errors:
+        report.add(WARN, t("舵机报过错误状态（不会触发卸力）", "Servos reported an error status (does not disarm)"),
+                   servo_error_lines(errors, report, joints),
+                   [t("过载/过流/过温：减轻该关节负载或缩短静止受力时间；舵机进入自身保护后出力会下降。",
+                      "Overload/overcurrent/overheat: reduce that joint's load or how long it holds it; a servo in its own "
+                      "protection cuts its output."),
+                    t("电压异常：检查电池和供电线；编码器异常：检查或更换该舵机。",
+                      "Voltage: check the battery and supply leads. Encoder: check or replace that servo.")])
+
+
 def explain_joints_missing(data, report, joints, offline_ids):
     t = report.t
     details = [t(f"MCU 在使能状态下连续 {SERVO_MISSING_CONFIRM_CYCLES} 个控制周期读不到 {joints.labels(offline_ids)} 的反馈"
@@ -172,9 +195,11 @@ def explain_joints_missing(data, report, joints, offline_ids):
                  f"{SERVO_MISSING_CONFIRM_CYCLES} control cycles in a row (or the last valid sample got older than "
                  f"{SERVO_FEEDBACK_MAX_AGE_MS} ms), latched a fault and switched torque off on every servo: that is "
                  f"the sudden limpness.")]
+    errors = [entry for entry in data.get("servo_errors") or [] if entry.get("id") in offline_ids]
+    details += servo_error_lines(errors, report, joints)
     checks = []
     limbs = {joints.limb(servo_id) for servo_id in offline_ids}
-    if len(offline_ids) >= SERVO_MISSING_JOINTS_FAULT_COUNT and len(limbs) > 1:
+    if len(offline_ids) >= MANY_JOINTS_OFFLINE and len(limbs) > 1:
         details.append(t(f"{len(offline_ids)} 个舵机分布在多条肢体上同时掉线，像是整条总线或供电出问题，而不是某一根线。",
                          f"{len(offline_ids)} servos across several limbs dropped together: this points at the whole "
                          f"bus or the power supply, not one cable."))
@@ -270,8 +295,8 @@ def explain_mcu_fault(name, diagnostic, data, report, joints):
                 [t("runtime 每次收到遥测都会补发方向表；等几秒后关节方向页显示“MCU 已确认”再上电。",
                    "The runtime resends the table on every telemetry packet; wait until the joint direction page "
                    "shows it confirmed, then arm."),
-                 t("一直不确认时，检查 Linux 与 MCU 固件是否为同一版本（遥测 MZH3）。",
-                   "If it never confirms, check that Linux and the MCU firmware are the same version (telemetry MZH3).")])
+                 t("一直不确认时，检查 Linux 与 MCU 固件是否为同一版本（遥测 MZH4）。",
+                   "If it never confirms, check that Linux and the MCU firmware are the same version (telemetry MZH4).")])
     if name == "arm_cancelled":
         return (t("上电过程中被取消（arm_cancelled）", "Arming cancelled (arm_cancelled)"),
                 [t("使能过程中上位机指令过期或桥断开，MCU 放弃上电。",
@@ -520,6 +545,12 @@ def analyze_link(data, report):
         if number((servo.get("counters") or {}).get("checksum_errors")) or number((servo.get("counters") or {}).get("length_errors")):
             checks.append(t("舵机总线有校验/长度错误：多为线材干扰、接触不良或线太长。",
                             "Checksum/length errors on the servo bus: usually noise, a poor contact or long cable."))
+        if number((servo.get("counters") or {}).get("device_errors")) and "servo_errors" not in data:
+            checks.append(t("device_errors 是舵机带错误状态的应答（过载、过流、电压等），旧固件把它们当成缺帧；先看负载和供电，"
+                            "不是线的问题。升级固件后可看到具体原因。",
+                            "device_errors are replies with an error status (overload, overcurrent, voltage...); this older "
+                            "firmware counted them as missing. Check load and supply, not the cable; newer firmware names the "
+                            "cause."))
         if number((servo.get("counters") or {}).get("duplicate_ids")):
             checks.append(t("出现重复 ID：两个舵机设成了同一个 ID，在标定页逐个检查。",
                             "Duplicate IDs: two servos share an ID; check them one by one."))
@@ -541,6 +572,7 @@ def analyze(data, lang="zh"):
     primary_offline = list(diagnostic.get("fault_offline_ids") or details.get("offline_ids") or [])
     analyze_primary(data, report, joints)
     analyze_servo_bus(data, report, joints, primary_offline)
+    analyze_servo_errors(data, report, joints)
     analyze_power_and_load(data, report, joints, primary_offline)
     analyze_motion(data, report)
     analyze_link(data, report)

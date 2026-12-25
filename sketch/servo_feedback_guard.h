@@ -12,15 +12,12 @@ class ServoFeedbackGuard {
     }
   }
 
-  // Fault on the simultaneous threshold or a per-joint consecutive threshold.
+  // Fault only on a joint that stays silent for consecutive reads, however many are missing at once: in a sync read
+  // one late servo can silence every servo after it for that cycle.
   bool missingFault(uint32_t mask) const {
     const uint32_t missing = ALL_MASK & ~mask;
-    unsigned missingCount = 0;
-    for (unsigned index = 0; index < MOTOR_COUNT; ++index) {
-      if (!(missing & (1u << index))) continue;
-      if (++missingCount >= SERVO_MISSING_JOINTS_FAULT_COUNT ||
-          missingCycles[index] >= SERVO_MISSING_CONFIRM_CYCLES) return true;
-    }
+    for (unsigned index = 0; index < MOTOR_COUNT; ++index)
+      if ((missing & (1u << index)) && missingCycles[index] >= SERVO_MISSING_CONFIRM_CYCLES) return true;
     return false;
   }
 

@@ -129,9 +129,12 @@ class FeetechBus {
 
   // Joints of the last feedback() that answered with a position outside the encoder range (subset of its mask).
   uint32_t overrangeMask() const { return overrange; }
+  // Error status byte of each joint's reply in the last feedback() (0 = no error or no reply).
+  const uint8_t* feedbackStatus() const { return statusBytes; }
 
   // Return a freshness mask; duplicate/error frames cannot make missing joints valid.  An over-range joint stays
-  // in the mask (it answered) and is reported through overrangeMask().
+  // in the mask (it answered) and is reported through overrangeMask().  A checksummed reply with an error status is a
+  // valid sample too, reported through feedbackStatus(); with the encoder error bit only if its position is plausible.
   uint32_t feedback(float* positions, float* velocities, float* reservedCurrents,
                     uint16_t* rawPositions = nullptr, uint16_t* rawSpeeds = nullptr,
                     uint16_t* rawLoads = nullptr, int16_t* loadPermille = nullptr) {
@@ -141,25 +144,31 @@ class FeetechBus {
     send(BROADCAST_ID, SYNC_READ, parameters, sizeof(parameters));
     uint32_t mask = 0;
     overrange = 0;
+    memset(statusBytes, 0, sizeof(statusBytes));
     const uint32_t deadline = micros() + SERVO_FEEDBACK_TIMEOUT_US;
     // Always drain bytes already buffered by the RX ISR even if preemption pushed us past deadline.
     while ((static_cast<int32_t>(deadline - micros()) > 0 || Serial1.available()) && mask != ALL_MASK) {
-      uint8_t id = 0, payload[MAX_PAYLOAD_BYTES];
+      uint8_t id = 0, status = 0, payload[MAX_PAYLOAD_BYTES];
       unsigned length = 0;
-      if (!receive(id, payload, length, deadline, &feedbackCounters)) break;
+      if (!receive(id, payload, length, deadline, &feedbackCounters, &status)) break;
+      for (unsigned index = 0; status && index < MOTOR_COUNT; ++index)
+        if (id == MOTOR_IDS[index]) statusBytes[index] |= status;
       if (length != FEEDBACK_BYTES) { ++feedbackCounters.lengthErrors; continue; }
       const int32_t ticks = decodePosition(word(payload));
       for (unsigned index = 0; index < MOTOR_COUNT; ++index) {
         if (id != MOTOR_IDS[index]) continue;
         if (mask & (1u << index)) { ++feedbackCounters.duplicateIds; break; }
+        const float position = (ticks - SERVO_CENTERS[index]) *
+                               (2 * PI_VALUE / SERVO_POSITION_STEPS) * sign(index);
+        if ((status & SERVO_STATUS_SENSOR) &&
+            (!inEncoderRange(ticks) || fabsf(position - positions[index]) > SERVO_SENSOR_MAX_STEP_RAD)) break;
         if (!inEncoderRange(ticks)) overrange |= 1u << index;
         const uint16_t rawLoad = word(payload + 2 * WORD_BYTES);
         if (rawPositions) rawPositions[index] = word(payload);
         if (rawSpeeds) rawSpeeds[index] = word(payload + WORD_BYTES);
         if (rawLoads) rawLoads[index] = rawLoad;
         if (loadPermille) loadPermille[index] = signedLoadPermille(rawLoad);
-        positions[index] = (ticks - SERVO_CENTERS[index]) *
-                           (2 * PI_VALUE / SERVO_POSITION_STEPS) * sign(index);
+        positions[index] = position;
         velocities[index] = signedSpeed(word(payload + WORD_BYTES)) * SERVO_SPEED_UNIT *
                             (2 * PI_VALUE / SERVO_SPEED_STEPS) * sign(index);
         reservedCurrents[index] = 0;
@@ -355,6 +364,7 @@ class FeetechBus {
  private:
   ServoFeedbackStats feedbackCounters = {};
   uint32_t overrange = 0;
+  uint8_t statusBytes[MOTOR_COUNT] = {};
   uint32_t negativeSigns = DEFAULT_NEGATIVE_SIGN_MASK;
   uint8_t input[RECEIVE_BUFFER_BYTES] = {};
   unsigned used = 0;
@@ -430,9 +440,10 @@ class FeetechBus {
     Serial1.flush();
     if (SERVO_DIRECTION_PIN >= 0) digitalWrite(SERVO_DIRECTION_PIN, LOW);
   }
-  // Resynchronize a bounded status-frame parser; reject checksum and device errors.
+  // Resynchronize a bounded status-frame parser; reject checksum errors.  Frames with an error status are counted and
+  // rejected too, unless the caller takes the status byte.
   bool receive(uint8_t& id, uint8_t* payload, unsigned& length, uint32_t deadline,
-               ServoFeedbackStats* stats = nullptr) {
+               ServoFeedbackStats* stats = nullptr, uint8_t* status = nullptr) {
     unsigned pastDeadlineBytes = 0;
     for (;;) {
       if (!Serial1.available()) {
@@ -459,9 +470,13 @@ class FeetechBus {
       for (unsigned index = ID_OFFSET; index < total; ++index) checksum += input[index];
       used = 0;
       if (checksum != BYTE_MASK) { if (stats) ++stats->checksumErrors; continue; }
-      if (input[STATUS_OFFSET] != 0) { if (stats) ++stats->deviceErrors; continue; }
+      if (input[STATUS_OFFSET] != 0) {
+        if (stats) ++stats->deviceErrors;
+        if (!status) continue;
+      }
       if (total - PACKET_OVERHEAD > MAX_PAYLOAD_BYTES) { if (stats) ++stats->lengthErrors; continue; }
       id = input[ID_OFFSET];
+      if (status) *status = input[STATUS_OFFSET];
       length = total - PACKET_OVERHEAD;
       memcpy(payload, input + PAYLOAD_OFFSET, length);
       return true;

@@ -68,6 +68,9 @@ def _telemetry_packet(
     targets_rad=None,
     signs_set=True,
     negative_signs=None,
+    status_recent=None,
+    status_seen=None,
+    status_count=None,
 ):
     n = wire.COUNT
     if negative_signs is None:
@@ -93,6 +96,9 @@ def _telemetry_packet(
         *load,
         *targets,
         negative_signs,
+        *(status_recent or [0] * n),
+        *(status_seen or [0] * n),
+        *(status_count or [0] * n),
     )
 
 
@@ -104,7 +110,7 @@ def test_wire_telemetry_and_live_gains_roundtrip():
         load_permille=[-450, 225] + [0] * (wire.COUNT - 2),
         targets_rad=[0.5, -0.25] + [0.0] * (wire.COUNT - 2),
     )
-    assert len(payload) == wire.TELEMETRY.size == 238
+    assert len(payload) == wire.TELEMETRY.size == 314
     tel = wire.decode_telemetry(payload)
     assert tel["commissioned"] is True
     assert tel["voltage_v"][0] == 7.8 and tel["voltage_v"][1] == 7.1
@@ -123,6 +129,21 @@ def test_wire_telemetry_and_live_gains_roundtrip():
     p_vals = vals[: wire.COUNT]
     d_vals = vals[wire.COUNT :]
     assert p_vals[0] == 12 and p_vals[12] == 5 and all(d == 255 for d in d_vals)
+
+
+def test_servo_error_status_is_reported_and_never_disarms():
+    runtime, _ = ready_runtime((0, -1, 0))
+    assert runtime.status()["servo_errors"] == []
+    index = list(MOTOR_TO_ID.values()).index(21)
+    recent, seen, count = [0] * wire.COUNT, [0] * wire.COUNT, [0] * wire.COUNT
+    recent[index], seen[index], count[index] = 32, 32 | 8 | 16, 25
+    runtime.receive_telemetry(_telemetry_packet(status_recent=recent, status_seen=seen, status_count=count))
+    status = runtime.status()
+    assert status["servo_errors"] == [
+        {"id": 21, "recent": ["overload"], "seen": ["overcurrent", "bit4", "overload"], "count": 25}]
+    assert not status["fault"] and "joints_offline" not in status["health_blockers"]
+    events = [event for event in runtime.diagnostics.snapshot()["events"] if event["event"] == "servo_error_status"]
+    assert len(events) == 1 and events[0]["servo_errors"] == status["servo_errors"]
 
 
 def test_boot_telemetry_populates_gains_voltage_temp_and_load():

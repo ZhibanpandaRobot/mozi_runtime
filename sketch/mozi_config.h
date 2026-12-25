@@ -111,13 +111,20 @@ static_assert(FEEDBACK_EARLY_US + SERVO_FEEDBACK_TIMEOUT_US + 1500 < CONTROL_US,
               "early cycle must start after the policy cycle's goal write + feedback read");
 // Provisional safety limits: validate bus timing and stopping behaviour on supported hardware.
 constexpr unsigned SERVO_MISSING_CONFIRM_CYCLES = 3;  // Same ID in consecutive feedback reads.
-constexpr unsigned SERVO_MISSING_JOINTS_FAULT_COUNT = 5;  // Simultaneously missing IDs that immediately fault.
-constexpr uint32_t SERVO_FEEDBACK_MAX_AGE_US = 30000;  // Maximum age of any last valid sample while enabled.
+// Maximum age of any last valid sample while enabled.  It must outlast SERVO_MISSING_CONFIRM_CYCLES misses, including
+// a phase-locked early read and the last read's timeout; at 30 ms two misses faulted even when the third read was valid.
+constexpr uint32_t SERVO_FEEDBACK_MAX_AGE_US = 45000;
 constexpr uint32_t MICROSECONDS_PER_MILLISECOND = 1000;  // Rounded-up age unit in the degraded state packet.
 static_assert(SERVO_MISSING_CONFIRM_CYCLES > 0, "missing confirmation must be nonzero");
-static_assert(SERVO_MISSING_JOINTS_FAULT_COUNT > 0 && SERVO_MISSING_JOINTS_FAULT_COUNT <= MOTOR_COUNT,
-              "missing joint fault threshold must fit the configured joints");
-static_assert(SERVO_FEEDBACK_MAX_AGE_US > CONTROL_US, "feedback age must allow one nominal cycle");
+static_assert(SERVO_FEEDBACK_MAX_AGE_US > SERVO_MISSING_CONFIRM_CYCLES * CONTROL_US + FEEDBACK_EARLY_US +
+                                              SERVO_FEEDBACK_TIMEOUT_US + 1500,
+              "feedback age must not expire before the missing confirmation cycles");
+// Error status byte of a servo reply (Feetech STS memory table 0x41: 1 voltage, 2 encoder, 4 overheat, 8 overcurrent,
+// 32 overload; names in python/mozi/wire.py SERVO_STATUS_NAMES).  The servo answered, so it is online: a status is
+// reported (telemetry) and never faults the robot.  With the encoder bit set, a position more than this far from the
+// last one is not trusted and counts as a missing reply.
+constexpr uint8_t SERVO_STATUS_SENSOR = 2;
+constexpr float SERVO_SENSOR_MAX_STEP_RAD = 0.35f;
 constexpr unsigned SERVO_FEEDBACK_HISTORY_SIZE = 16;  // MCU cycles retained in each diagnostic snapshot.
 struct ServoFeedbackStats {
   uint32_t noValidResponse, checksumErrors, lengthErrors, deviceErrors;
@@ -188,9 +195,10 @@ static_assert(SERVO_MID_SHIFT[LEFT_SHOULDER_PITCH_INDEX] == -SHOULDER_PITCH_MID_
               "shoulder pitch mid sits at model -45 deg on both sides");
 // Feetech position offset (EEPROM 0x1F): sign-magnitude, bit 15 = negative.  RESET_MID rewrites it so the present
 // position reads CAL_HOLD_POS; present = encoder - offset, so raising the offset lowers the reading by the same
-// amount.  The magnitude is limited to half a turn.
+// amount.  ZERO computes the offset from the shaft angle within one turn (see ServoService::advanceOffset).
 constexpr uint16_t SERVO_OFFSET_SIGN = 0x8000;
-constexpr int32_t SERVO_OFFSET_MAX = 2047;
+constexpr int32_t SERVO_OFFSET_MAX = 2047;  // Documented for the STS series; a servo may accept more.
+constexpr int32_t SERVO_TURN_STEPS = 4096;  // Encoder steps in one shaft turn.
 // Persistent mid commands are spaced across control ticks, not blocking delays.
 constexpr unsigned CAL_ZERO_MAX_RETRIES = 3;  // In addition to the initial RESET_MID.
 constexpr unsigned CAL_PROBE_ATTEMPTS = 2;  // Retry only read-only contact, never a failed mid sequence.
