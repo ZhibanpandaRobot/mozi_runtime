@@ -60,15 +60,6 @@ async function checkWorkbench() {
   window.mockState.imu_sample_received = true;
   window.mockState.imu_sample_fresh = true;
   window.mockState.imu_ready = true;
-  const servoIndex = window.mockState.ids.indexOf(21);
-  window.mockState.servo_errors = [{id: 21, recent: ["overload"], seen: ["overcurrent", "overload"], count: 25}];
-  await pause(POLL_WAIT_MS);
-  assert(document.querySelector("#notice").textContent.includes("ID 21 过载"), "an active servo error is a visible warning");
-  assert(document.querySelector("#link-detail").textContent.includes("21:过流、过载 ×25"), "link diagnostics keep the error cause and count");
-  assert(document.querySelector(`#online-${servoIndex}`).title.includes("过载"), "the joint row names the servo error");
-  window.mockState.servo_errors[0].recent = [];
-  await pause(POLL_WAIT_MS);
-  assert(!document.querySelector("#notice").textContent.includes("舵机报错"), "the warning clears when the servo stops reporting it");
   assert(document.documentElement.scrollWidth <= window.innerWidth, "mobile page must not overflow");
   click('[data-panel="control"]');
   await pause(POLL_WAIT_MS);

@@ -99,16 +99,6 @@ def test_host_blockers_and_other_faults():
     assert titles(healthy, "fault") == []
 
 
-def test_servo_error_status_is_not_blamed_on_the_cable():
-    errors = [{"id": 21, "recent": [], "seen": ["overload"], "count": 25}]
-    findings = fault_report.analyze(export(fault="", fault_details={}, mode="hold", servo_errors=errors), "en")
-    assert titles(findings, "warn") == ["Servos reported an error status (does not disarm)"]
-    assert "ID 21 right_hip_roll answered with an error status: overload, 25 frames" in text(findings)
-    # Firmware without the status bytes counted such replies as missing.
-    old = {"counters": {"no_valid_response": 26, "checksum_errors": 1, "device_errors": 25}}
-    assert "counted them as missing" in text(fault_report.analyze(export(servo_diagnostic=old), "en"))
-
-
 def test_low_voltage_and_heat_are_reported():
     voltages, temps = [8.1] * len(IDS), [30] * len(IDS)
     voltages[3], temps[5] = 6.9, 70

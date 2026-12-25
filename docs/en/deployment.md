@@ -53,8 +53,8 @@ The servo encoder range is 0-4095. When a joint is pushed past an end, or its ze
 
 A servo under sustained load can answer with an error status (overload, overcurrent, overheat, voltage or encoder). It is still online:
 
-- The MCU uses its feedback as usual and does not disarm. The UI shows a warning; link diagnostics list each ID with the cause and a count, and `servo_errors` in `/api/status` holds the same data. With an encoder error, a position that jumps or leaves the encoder range counts as missing.
-- A servo in its own protection can cut its output, so the robot may sag or fall without a disarm. Reduce the load on that joint when the warning appears.
+- The MCU uses its feedback as usual and does not disarm. With an encoder error, a position that jumps or leaves the encoder range counts as missing.
+- A servo in its own protection can cut its output, so the robot may sag or fall without a disarm. Reduce the load on that joint.
 - The MCU latches `joints_missing` and disarms only when a joint gives no valid reply for 3 control cycles in a row, or its last valid sample is older than 45 ms. Typical causes are a loose cable or a power dropout.
 
 ### Prepare and check

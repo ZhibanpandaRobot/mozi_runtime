@@ -21,10 +21,9 @@ constexpr unsigned LATENCY_CONFIG_BYTES = 12, LATENCY_HEADER_BYTES = 24, LATENCY
 // LatencyHeader.flags: recording active; stopped and this batch is the final one (drained).
 constexpr uint32_t LATENCY_FLAG_ACTIVE = 1, LATENCY_FLAG_DRAINED = 2;
 // Hardware telemetry and RAM-only live gain channels (python/mozi/wire.py TELEMETRY_MAGIC / LIVE_GAINS_MAGIC).
-// Telemetry v3 (MZH3) adds the active joint direction mask and whether the host has set it since the bridge connected;
-// v4 (MZH4) adds the servo error status bytes of the feedback replies.
-constexpr char TELEMETRY_MAGIC[] = "MZH4", LIVE_GAINS_MAGIC[] = "MZG1";
-constexpr unsigned TELEMETRY_BYTES = 314, LIVE_GAINS_BYTES = 46;
+// Telemetry v3 (MZH3) adds the active joint direction mask and whether the host has set it since the bridge connected.
+constexpr char TELEMETRY_MAGIC[] = "MZH3", LIVE_GAINS_MAGIC[] = "MZG1";
+constexpr unsigned TELEMETRY_BYTES = 238, LIVE_GAINS_BYTES = 46;
 // Per-robot joint directions from the host (python/mozi/wire.py MOTOR_SIGNS_MAGIC): see validNegativeSignMask.
 constexpr char MOTOR_SIGNS_MAGIC[] = "MZD1";
 constexpr unsigned MOTOR_SIGNS_BYTES = 12;
@@ -147,9 +146,6 @@ struct TelemetryPacket {
   int16_t loadPermille[MOTOR_COUNT];
   float targets[MOTOR_COUNT];  // Last goal written to the bus (encoder frame), for the web view.
   uint32_t negativeSigns;  // Active direction mask: bit i set = joint i has sign -1.
-  // Servo error status bits: since the last 1 Hz report, since boot, and feedback replies with any bit set (saturating).
-  uint8_t statusRecent[MOTOR_COUNT], statusSeen[MOTOR_COUNT];
-  uint16_t statusCount[MOTOR_COUNT];
 };
 struct LiveGainsPacket {
   char magic[MAGIC_BYTES];

@@ -113,9 +113,8 @@ static void testFeedback(FeetechBus& bus) {
     response(MOTOR_IDS[1], {0, 32, 0, 0, 0, 0});  // 8192: far past the encoder end, still online.
     response(MOTOR_IDS[2], {255, 7, 0, 0, 0, 0}, 2);
   };
-  // An error status does not take a servo offline: its checksummed sample is used and the status is reported.
+  // An error status does not take a servo offline: its checksummed sample is used.
   assert(bus.feedback(positions, velocities, currents) == 0b111u && bus.overrangeMask() == 0b10u);
-  assert(bus.feedbackStatus()[0] == 0 && bus.feedbackStatus()[2] == 2);
   const auto counters = bus.feedbackStats();
   assert(counters.checksumErrors == 1 && counters.deviceErrors == 2);
   assert(counters.invalidPositions == 0 && counters.duplicateIds == 2);
@@ -135,7 +134,6 @@ static void testFeedback(FeetechBus& bus) {
         response(MOTOR_IDS[index], {0, 7, 0, 0, 0, 0}, index == 7 ? status : 0);
     };
     for (unsigned cycle = 0; cycle < 10; ++cycle) assert(bus.feedback(positions, velocities, currents) == ALL_MASK);
-    assert(bus.feedbackStatus()[7] == status && bus.feedbackStatus()[6] == 0);
     assert(std::abs(positions[7] - (1792 - SERVO_CENTERS[7]) * 2 * PI_VALUE / 4095 * MOTOR_SIGNS[7]) < 1e-5f);
   }
   // With the encoder error bit a small move is used; a jump or an out-of-range value is not.
@@ -149,14 +147,14 @@ static void testFeedback(FeetechBus& bus) {
   for (const uint16_t bad : {uint16_t(3000), uint16_t(4096), uint16_t(0x8005)}) {
     encoderRaw = bad;
     assert(bus.feedback(positions, velocities, currents) == (ALL_MASK & ~(1u << 7)));
-    assert(positions[7] == trusted && bus.feedbackStatus()[7] == 2 && !(bus.overrangeMask() & (1u << 7)));
+    assert(positions[7] == trusted && !(bus.overrangeMask() & (1u << 7)));
   }
   const auto afterStatus = Serial1.packets.size();
   Serial1.respond = [](const auto&) {
     for (unsigned index = 0; index < MOTOR_COUNT; ++index)
       response(MOTOR_IDS[index], {255, 7, 0, 0, 0, 0});
   };
-  assert(bus.feedback(positions, velocities, currents) == ALL_MASK && bus.feedbackStatus()[7] == 0);
+  assert(bus.feedback(positions, velocities, currents) == ALL_MASK);
   // Recovery is read-only: neither EEPROM writes nor zero/midpoint commands are sent.
   assert(Serial1.packets.size() == afterStatus + 1);
   assert(Serial1.packets.back()[4] == FeetechBus::SYNC_READ);

@@ -129,12 +129,10 @@ class FeetechBus {
 
   // Joints of the last feedback() that answered with a position outside the encoder range (subset of its mask).
   uint32_t overrangeMask() const { return overrange; }
-  // Error status byte of each joint's reply in the last feedback() (0 = no error or no reply).
-  const uint8_t* feedbackStatus() const { return statusBytes; }
 
   // Return a freshness mask; duplicate/error frames cannot make missing joints valid.  An over-range joint stays
   // in the mask (it answered) and is reported through overrangeMask().  A checksummed reply with an error status is a
-  // valid sample too, reported through feedbackStatus(); with the encoder error bit only if its position is plausible.
+  // valid sample too; with the encoder error bit only if its position is plausible.
   uint32_t feedback(float* positions, float* velocities, float* reservedCurrents,
                     uint16_t* rawPositions = nullptr, uint16_t* rawSpeeds = nullptr,
                     uint16_t* rawLoads = nullptr, int16_t* loadPermille = nullptr) {
@@ -144,15 +142,12 @@ class FeetechBus {
     send(BROADCAST_ID, SYNC_READ, parameters, sizeof(parameters));
     uint32_t mask = 0;
     overrange = 0;
-    memset(statusBytes, 0, sizeof(statusBytes));
     const uint32_t deadline = micros() + SERVO_FEEDBACK_TIMEOUT_US;
     // Always drain bytes already buffered by the RX ISR even if preemption pushed us past deadline.
     while ((static_cast<int32_t>(deadline - micros()) > 0 || Serial1.available()) && mask != ALL_MASK) {
       uint8_t id = 0, status = 0, payload[MAX_PAYLOAD_BYTES];
       unsigned length = 0;
       if (!receive(id, payload, length, deadline, &feedbackCounters, &status)) break;
-      for (unsigned index = 0; status && index < MOTOR_COUNT; ++index)
-        if (id == MOTOR_IDS[index]) statusBytes[index] |= status;
       if (length != FEEDBACK_BYTES) { ++feedbackCounters.lengthErrors; continue; }
       const int32_t ticks = decodePosition(word(payload));
       for (unsigned index = 0; index < MOTOR_COUNT; ++index) {
@@ -364,7 +359,6 @@ class FeetechBus {
  private:
   ServoFeedbackStats feedbackCounters = {};
   uint32_t overrange = 0;
-  uint8_t statusBytes[MOTOR_COUNT] = {};
   uint32_t negativeSigns = DEFAULT_NEGATIVE_SIGN_MASK;
   uint8_t input[RECEIVE_BUFFER_BYTES] = {};
   unsigned used = 0;

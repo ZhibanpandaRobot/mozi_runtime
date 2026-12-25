@@ -120,8 +120,8 @@ static_assert(SERVO_FEEDBACK_MAX_AGE_US > SERVO_MISSING_CONFIRM_CYCLES * CONTROL
                                               SERVO_FEEDBACK_TIMEOUT_US + 1500,
               "feedback age must not expire before the missing confirmation cycles");
 // Error status byte of a servo reply (Feetech STS memory table 0x41: 1 voltage, 2 encoder, 4 overheat, 8 overcurrent,
-// 32 overload; names in python/mozi/wire.py SERVO_STATUS_NAMES).  The servo answered, so it is online: a status is
-// reported (telemetry) and never faults the robot.  With the encoder bit set, a position more than this far from the
+// 32 overload).  The servo answered, so it is online: a status
+// never faults the robot.  With the encoder bit set, a position more than this far from the
 // last one is not trusted and counts as a missing reply.
 constexpr uint8_t SERVO_STATUS_SENSOR = 2;
 constexpr float SERVO_SENSOR_MAX_STEP_RAD = 0.35f;

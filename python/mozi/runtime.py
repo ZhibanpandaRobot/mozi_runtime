@@ -256,7 +256,6 @@ class Runtime:
         self.servo_voltages_v = [None] * len(_MOTOR_NAMES)
         self.servo_temps_c = [None] * len(_MOTOR_NAMES)
         self.servo_loads_pct = [0.0] * len(_MOTOR_NAMES)
-        self.servo_errors = []  # wire.decode_telemetry servo_errors: error statuses only warn, they never disarm.
         self.telemetry_at = None
         # Last goal the MCU wrote to the bus (rad, mechanical) from 1 Hz telemetry; zeros until the first report,
         # as the MCU's own echo starts.
@@ -661,11 +660,6 @@ class Runtime:
             self.servo_voltages_v = list(tel["voltage_v"])
             self.servo_temps_c = list(tel["temp_c"])
             self.servo_loads_pct = list(tel["load_pct"])
-            if tel["servo_errors"] and tel["servo_errors"] != self.servo_errors:
-                self.diagnostics.emit("servo_error_status", level="WARNING", mode=self.mode,
-                                      servo_errors=tel["servo_errors"], load_pct=list(tel["load_pct"]),
-                                      voltage_v=list(tel["voltage_v"]), temp_c=list(tel["temp_c"]))
-            self.servo_errors = tel["servo_errors"]
             self.mcu_targets = list(tel["targets_rad"])
             signs_payload = self._check_motor_signs_locked(tel["signs_set"], tel["negative_signs"])
             for index in range(len(_MOTOR_NAMES)):
@@ -2392,7 +2386,6 @@ class Runtime:
                 list(self.servo_voltages_v),
                 list(self.servo_temps_c),
                 list(self.servo_loads_pct),
-                self.servo_errors,
                 self.telemetry_at,
                 list(self.mcu_targets),
                 self._gyro_drift_warning_locked(now),
@@ -2414,7 +2407,7 @@ class Runtime:
          service_pending, service_reply, held_joints, servo_gains,
          joint_test_snap, gyro_cal_status, latency_status, accel_cal_status,
          servo_missing_counts, servo_voltages_v, servo_temps_c, servo_loads_pct,
-         servo_errors, telemetry_at, mcu_targets, gyro_drift_warning, live_gains_active, servo_scan) = snap
+         telemetry_at, mcu_targets, gyro_drift_warning, live_gains_active, servo_scan) = snap
 
         valid_v = [v for v in servo_voltages_v if v is not None]
         valid_t = [t for t in servo_temps_c if t is not None]
@@ -2504,7 +2497,6 @@ class Runtime:
             "servo_voltages_v": servo_voltages_v,
             "servo_temps_c": servo_temps_c,
             "servo_loads_pct": servo_loads_pct,
-            "servo_errors": servo_errors,
             "battery_min_v": min(valid_v) if valid_v else None,
             "servo_max_temp_c": max(valid_t) if valid_t else None,
             "servo_max_load_pct": round(max_load, 1) if telemetry_at is not None else None,

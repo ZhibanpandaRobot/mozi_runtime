@@ -97,9 +97,6 @@ const BLOCKERS = {
   mcu_not_enabled: "等待 MCU 使能确认", attitude_limit: "姿态超出原策略阈值；行走中保留上次目标，不返回默认姿态",
   policy_inference_timeout: "策略推理超过安全期限", getting_up: "起身中：速度指令置 0，站稳后自动恢复", no_policy: "未加载任何动作策略",
 };
-// Error status of a servo reply (python/mozi/wire.py SERVO_STATUS_NAMES): the servo is online, so it only warns.
-const SERVO_ERRORS = {voltage: "电压异常", encoder: "编码器异常", overheat: "过温", overcurrent: "过流", overload: "过载"};
-const servoErrors = (names = []) => names.map((name) => SERVO_ERRORS[name] || name).join("、");
 const KEY_BINDINGS = {w: ["vx", 1], s: ["vx", -1], a: ["vy", 1], d: ["vy", -1], q: ["vtheta", 1], e: ["vtheta", -1]};
 const element = (id) => document.getElementById(id);
 const text = (id, value) => { element(id).textContent = value; };
@@ -731,10 +728,6 @@ function render() {
   if (Number.isFinite(state.servo_max_temp_c) && Number.isFinite(state.servo_temp_warn_c) && state.servo_max_temp_c >= state.servo_temp_warn_c) {
     warnings.push(`舵机温度偏高 (${state.servo_max_temp_c}°C)`);
   }
-  const servoAlarms = (state.servo_errors || []).filter((entry) => entry.recent.length);
-  if (servoAlarms.length) {
-    warnings.push(`舵机报错 ${servoAlarms.map((entry) => `ID ${entry.id} ${servoErrors(entry.recent)}`).join("，")}（不会自动卸力，出力可能下降，请减轻负载）`);
-  }
   if (state.gyro_drift_warning?.drifting) {
     warnings.push(`静止陀螺仪漂移 ${state.gyro_drift_warning.deg_s}°/s，建议在「链路诊断」重新校准零偏`);
   }
@@ -770,8 +763,6 @@ function render() {
     if (Number.isFinite(temp)) tipParts.push(`温度 ${temp}°C`);
     if (Number.isFinite(load)) tipParts.push(`负载 ${load.toFixed(1)}%`);
     if (Number.isFinite(drops) && drops > 0) tipParts.push(`累计缺帧 ${drops}`);
-    const servoError = (state.servo_errors || []).find((entry) => entry.id === state.ids[index]);
-    if (servoError) tipParts.push(`舵机报错 ${servoErrors(servoError.seen)} ×${servoError.count}`);
     if (tipParts.length) onlineCell.title = tipParts.join(" · ");
     const held = (state.held_joints || []).includes(index);
     text(`torque-${index}`, state.mode === "calibrate" ? (held ? "使能" : "卸力") : "—");
@@ -844,8 +835,6 @@ function render() {
       .filter((id) => id !== null).join(", ") || "无"],
     ["累计缺帧计数 (ID:次)", (state.servo_missing_counts || [])
       .map((count, index) => (count > 0 ? `${state.ids[index]}:${count}` : null)).filter(Boolean).join(", ") || "无"],
-    ["舵机报错 (ID:原因 ×次)", (state.servo_errors || [])
-      .map((entry) => `${entry.id}:${servoErrors(entry.seen)} ×${entry.count}`).join(", ") || "无"],
     ["舵机最低电压 / 最高温", `${Number.isFinite(state.battery_min_v) ? `${state.battery_min_v.toFixed(1)} V` : "等待遥测"} / ${Number.isFinite(state.servo_max_temp_c) ? `${state.servo_max_temp_c}°C` : "—"}`],
     ["舵机峰值负载 / 遥测年龄", `${Number.isFinite(state.servo_max_load_pct) ? `${state.servo_max_load_pct.toFixed(1)}%` : "—"} / ${Number.isFinite(state.telemetry_age_ms) ? `${Math.round(state.telemetry_age_ms)} ms` : "未收到"}`],
     ["分体 RAM 增益同步", state.auto_policy_ram_gains ? (state.live_gains_active ? "已启用（当前动作 RAM 覆盖中）" : "已启用（待机使用 EEPROM）") : "已关闭"],
