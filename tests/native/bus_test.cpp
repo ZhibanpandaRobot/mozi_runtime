@@ -247,13 +247,7 @@ static void testServices(FeetechBus& bus) {
   assert(!service.advance(bus, held, reply));  // Verify torque-off.
   assert(!service.advance(bus, held, reply));  // First mid.
   assert(Serial1.later.empty() && Serial1.incoming.empty());  // Its late status frame was consumed before return.
-  for (unsigned repeat = 1; repeat < 5; ++repeat) {
-    delay(10);
-    assert(!service.advance(bus, held, reply));
-    assert(Serial1.later.empty() && Serial1.incoming.empty());
-  }
-  assert(midSentUs.size() == 5);
-  for (unsigned repeat = 1; repeat < 5; ++repeat) assert(midSentUs[repeat] - midSentUs[repeat - 1] >= CAL_MID_INTERVAL_US);
+  assert(midSentUs.size() == 1);
   // The settle wait still runs from the last mid's send, not from the end of its reply window.
   fakeTime = midSentUs.back() + CAL_MID_SETTLE_US - 100;
   const auto settling = Serial1.packets.size();
@@ -265,7 +259,7 @@ static void testServices(FeetechBus& bus) {
   assert(reply.error == 0 && reply.value == 2048 && reply.sequence == 5);
   unsigned mids = 0;
   for (unsigned index = start; index < Serial1.packets.size(); ++index) mids += Serial1.packets[index][4] == 0x0B;
-  assert(mids == 5);
+  assert(mids == 1);
   service.start(request);
   assert(!service.advance(bus, held, reply));
   service.cancel();
@@ -295,13 +289,21 @@ static void testServices(FeetechBus& bus) {
   request.operation = ZERO;
   service.start(request);
   for (unsigned stage = 0; stage < 3; ++stage) assert(!service.advance(bus, held, reply));
-  for (unsigned repeat = 0; repeat < 5; ++repeat) {
-    assert(!service.advance(bus, held, reply));
-    delay(10);
+  midSentUs.clear();
+  for (unsigned attempt = 0; attempt <= 3; ++attempt) {
+    assert(!service.advance(bus, held, reply) && torque == 0);
+    assert(midSentUs.size() == attempt + 1);
+    delay(101);
+    const bool done = service.advance(bus, held, reply);
+    assert(done == (attempt == 3) && torque == 0);
+    if (!done) {
+      fakeTime = midSentUs.back() + 999900;
+      assert(!service.advance(bus, held, reply) && midSentUs.size() == attempt + 1);
+      fakeTime = midSentUs.back() + 1000000;
+    }
   }
-  delay(100);
   // The failed joint is released here; the sketch then releases every other hold.
-  assert(service.advance(bus, held, reply) && reply.error == 4 && torque == 0 && held == (ALL_MASK & ~1u));
+  assert(reply.error == SERVICE_ZERO_TIMEOUT && reply.value == present && held == (ALL_MASK & ~1u));
   Serial1.respond = {};
   start = Serial1.packets.size();
   service.start(request);
@@ -340,7 +342,7 @@ static void testCalibrationRetries(FeetechBus& bus) {
     }
     if (packet[4] != FeetechBus::READ_REGISTER) return;
     if (packet[5] == FeetechBus::TORQUE && dropTorqueReads) { --dropTorqueReads; return; }
-    if (packet[5] == FeetechBus::PRESENT && mids == CAL_MID_REPEATS && dropMidReads) { --dropMidReads; return; }
+    if (packet[5] == FeetechBus::PRESENT && mids && dropMidReads) { --dropMidReads; return; }
     const uint16_t value = packet[5] == FeetechBus::TORQUE ? torque : packet[5] == FeetechBus::GOAL ? goal : 2048;
     std::vector<uint8_t> bytes = {uint8_t(value)};
     if (packet[6] == 2) bytes.push_back(value >> 8);
@@ -375,16 +377,13 @@ static void testCalibrationRetries(FeetechBus& bus) {
   service.start(request);
   for (unsigned stage = 0; stage < 3; ++stage) assert(!service.advance(bus, held, reply));
   mids = 0;
-  for (unsigned repeat = 0; repeat < CAL_MID_REPEATS; ++repeat) {
-    assert(!service.advance(bus, held, reply));
-    delay(10);
-  }
+  assert(!service.advance(bus, held, reply));
   delay(100);
   dropMidReads = 1;
   assert(!service.advance(bus, held, reply) && dropMidReads == 0);  // Lost read, retried next tick.
   assert(!service.advance(bus, held, reply));  // Read again, within tolerance.
   assert(!service.advance(bus, held, reply));  // Hold center.
-  assert(service.advance(bus, held, reply) && reply.error == 0 && mids == CAL_MID_REPEATS);
+  assert(service.advance(bus, held, reply) && reply.error == 0 && mids == 1);
   // Other operations keep failing at once.
   ++request.sequence;
   request.operation = JOINT_RELEASE;
@@ -462,7 +461,7 @@ static ReplyPacket runService(FeetechBus& bus, ServoService& service, uint8_t op
   request.value = value;
   ReplyPacket reply = {};
   service.start(request);
-  for (unsigned tick = 0; tick < 50; ++tick) {
+  for (unsigned tick = 0; tick < (operation == GAINS_WRITE ? 500u : 50u); ++tick) {
     if (service.advance(bus, held, reply)) return reply;
     delay(10);
   }
@@ -524,6 +523,25 @@ static void testGains(FeetechBus& bus) {
   assert(reply.error == SERVICE_GAIN_UNLOCK_FAILED && locked.regs[0x15] == 32 && bus.gainP(0) == 5);
   service.relock(bus);
   assert(locked.regs[0x37] == 1);
+  // Three transient dropped replies, or a persistently wrong RAM pair: neither replays EEPROM writes.
+  for (bool recover : {true, false}) {
+    FakeGainServo flaky;
+    flaky.acceptsLive = recover;
+    flaky.install();
+    std::vector<uint32_t> reads;
+    Serial1.respond = [&, inner = Serial1.respond](const auto& packet) {
+      if (packet[4] == FeetechBus::READ_REGISTER && packet[5] == FeetechBus::LIVE_GAINS) {
+        if (!reads.empty()) assert(fakeTime - reads.back() >= 1000000u);
+        reads.push_back(fakeTime);
+        if (recover && reads.size() < 4) return;
+      }
+      inner(packet);
+    };
+    reply = runService(bus, service, GAINS_WRITE, 7 | 11 << 8, held);
+    assert(reads.size() == 4 && reply.error == (recover ? SERVICE_OK : SERVICE_GAIN_VERIFY_FAILED));
+    assert(flaky.eepromWrites == 1 && flaky.unlocks == 1 && flaky.regs[0x37] == 1 && flaky.regs[0x28] == 0);
+    Serial1.respond = nullptr;
+  }
   // Request values outside the byte pair, or a zero P, are rejected before the bus.
   assert(validServiceValue(GAINS_WRITE, 5 | 12 << 8) && !validServiceValue(GAINS_WRITE, 0x10000) &&
          !validServiceValue(GAINS_WRITE, 12 << 8) && !validServiceValue(GAINS_WRITE, -1) &&
@@ -663,6 +681,22 @@ static void testSetServoId(FeetechBus& bus) {
   assert(reply.error == 0 && reply.value == target);
   assert(servo.id == target && servo.regs[0x05] == target && servo.regs[0x37] == 1 && servo.regs[0x28] == 0);
   assert(servo.idWrites == 1 && held == 1u << 4);
+  // Rename the now-held ID 12 to ID 40. Keep monitoring ID 12 until torque-off is verified,
+  // then remove it before the ID changes; an unrelated joint remains held.
+  ServicePacket rename = {};
+  rename.operation = SET_SERVO_ID;
+  rename.index = RIGHT_SHOULDER_PITCH_INDEX;
+  rename.value = target;
+  servo.regs[0x28] = 1;
+  held |= 1u;
+  service.start(rename);
+  bool renamed = false;
+  for (unsigned tick = 0; tick < 50 && !renamed; ++tick) {
+    renamed = service.advance(bus, held, reply);
+    assert(bool(held & 1u) == bool(servo.regs[0x28]) && (held & (1u << 4)));
+    delay(10);
+  }
+  assert(renamed && !reply.error && servo.id == 40 && held == (1u << 4));
   // Another servo already answers at the target ID: nothing is written.
   FakeIdServo second;
   second.otherAtTarget = true;
@@ -788,7 +822,7 @@ static ReplyPacket runJointService(FeetechBus& bus, ServoService& service, uint8
   request.index = index;
   ReplyPacket reply = {};
   service.start(request);
-  for (unsigned tick = 0; tick < 100; ++tick) {
+  for (unsigned tick = 0; tick < 500; ++tick) {
     if (service.advance(bus, held, reply)) return reply;
     delay(10);
   }
@@ -808,7 +842,7 @@ static void testOverrangeZero(FeetechBus& bus) {
   uint32_t held = 0;
   const ReplyPacket reply = runJointService(bus, service, ZERO, 0, held);
   assert(reply.error == 0 && reply.value == CAL_HOLD_POS && held == 1u);
-  assert(servo.mids == CAL_MID_REPEATS && servo.offsetWrites == 0 && servo.encoder - servo.offset == CAL_HOLD_POS);
+  assert(servo.mids == 1 && servo.offsetWrites == 0 && servo.encoder - servo.offset == CAL_HOLD_POS);
   Serial1.respond = nullptr;
 }
 
@@ -820,6 +854,23 @@ static void testShiftedZero(FeetechBus& bus) {
   static_assert(calZeroPosition(LEFT_SHOULDER_PITCH_INDEX) == 1536 && calZeroPosition(RIGHT_SHOULDER_PITCH_INDEX) == 2560 &&
                 calZeroPosition(0) == CAL_HOLD_POS, "calibration hold positions");
   ServoService service;
+  // Move the released joint after each goal write, before the final position interlock.
+  // +/-33 ticks must rewrite; +/-32 may enable, including on the last allowed attempt.
+  for (uint8_t index : {uint8_t(0), uint8_t(LEFT_SHOULDER_PITCH_INDEX), uint8_t(RIGHT_SHOULDER_PITCH_INDEX)}) {
+    FakeOffsetServo servo;
+    servo.install();
+    Serial1.respond = [&servo, index, inner = Serial1.respond](const auto& sent) {
+      if (sent[4] == FeetechBus::RESET_MID) assert(servo.regs[0x28] == 0);
+      if (sent[4] == FeetechBus::WRITE_REGISTER && sent[5] == FeetechBus::GOAL)
+        servo.encoder += (index == LEFT_SHOULDER_PITCH_INDEX ? -1 : 1) * (servo.mids < 4 ? 33 : 32);
+      if (sent[4] == FeetechBus::WRITE_REGISTER && sent[5] == FeetechBus::TORQUE && sent[6])
+        assert(servo.mids == 4 && abs(servo.encoder - servo.offset - calZeroPosition(index)) == 32);
+      inner(sent);
+    };
+    uint32_t held = 0;
+    const ReplyPacket reply = runJointService(bus, service, ZERO, index, held);
+    assert(reply.error == 0 && held == (1u << index) && servo.mids == 4 && servo.regs[0x28] == 1);
+  }
   for (const auto& [index, encoder] : {std::pair<uint8_t, int32_t>{LEFT_SHOULDER_PITCH_INDEX, 3175},
                                        std::pair<uint8_t, int32_t>{RIGHT_SHOULDER_PITCH_INDEX, 2886}}) {
     FakeOffsetServo servo;
@@ -830,13 +881,13 @@ static void testShiftedZero(FeetechBus& bus) {
     const ReplyPacket reply = runJointService(bus, service, ZERO, index, held);
     const int32_t zero = calZeroPosition(index);
     assert(reply.error == 0 && reply.value == zero && held == (1u << index));
-    assert(servo.mids == CAL_MID_REPEATS && servo.offsetWrites == 1 && servo.offset == encoder - zero);
+    assert(servo.mids == 1 && servo.offsetWrites == 1 && servo.offset == encoder - zero);
     assert(servo.encoder - servo.offset == zero && servo.goal() == zero && servo.regs[0x28] == 1 && servo.regs[0x37] == 1);
     // CENTER holds the same zero raw and never touches the mid or the offset.
     servo.regs[0x28] = 0;
     held = 0;
     const ReplyPacket center = runJointService(bus, service, CENTER, index, held);
-    assert(center.error == 0 && center.value == zero && servo.goal() == zero && servo.mids == CAL_MID_REPEATS &&
+    assert(center.error == 0 && center.value == zero && servo.goal() == zero && servo.mids == 1 &&
            servo.offsetWrites == 1 && held == (1u << index));
   }
   // An offset beyond half a turn is refused before any EEPROM unlock; the joint is left released.
@@ -872,7 +923,7 @@ static void testShiftedZero(FeetechBus& bus) {
     servo.install();
     uint32_t held = 0;
     const ReplyPacket reply = runJointService(bus, service, ZERO, LEFT_SHOULDER_PITCH_INDEX, held);
-    assert(reply.error == 0 && servo.mids == CAL_MID_REPEATS);
+    assert(reply.error == 0 && servo.mids == 1);
   }
   // Joints without a shift keep the plain mid sequence: no offset access.
   {

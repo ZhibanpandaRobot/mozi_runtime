@@ -192,10 +192,10 @@ static_assert(SERVO_MID_SHIFT[LEFT_SHOULDER_PITCH_INDEX] == -SHOULDER_PITCH_MID_
 constexpr uint16_t SERVO_OFFSET_SIGN = 0x8000;
 constexpr int32_t SERVO_OFFSET_MAX = 2047;
 // Persistent mid commands are spaced across control ticks, not blocking delays.
-constexpr unsigned CAL_MID_REPEATS = 5;
+constexpr unsigned CAL_ZERO_MAX_RETRIES = 3;  // In addition to the initial RESET_MID.
 constexpr unsigned CAL_PROBE_ATTEMPTS = 2;  // Retry only read-only contact, never a failed mid sequence.
 // ZERO / CENTER: a stage whose bus transaction failed (lost reply or readback) is retried on the next ticks, up to
-// this many attempts in all.  Only idempotent steps; a wrong result (mid out of tolerance, offset range) never retries.
+// this many attempts in all. These bus retries do not consume zero-position rewrite attempts.
 constexpr unsigned CAL_STAGE_ATTEMPTS = 3;
 // A calibration hold is released only after its joint has had no valid feedback this long.  Held joints keep a fixed
 // goal (no motion command runs in calibration), so this tolerates bus noise; motion keeps SERVO_FEEDBACK_MAX_AGE_US.
@@ -205,9 +205,9 @@ constexpr uint32_t CAL_HOLD_MAX_AGE_US = 100000;
 // times; any collision, extra frame or stray byte in one of them marks the ID as shared by several servos.
 constexpr unsigned SERVO_SCAN_BLOCK_IDS = 16;
 constexpr unsigned SERVO_SCAN_PROBES = 3;
-constexpr uint32_t CAL_MID_INTERVAL_US = 10000;
+constexpr uint32_t CAL_MID_INTERVAL_US = 1000000;
 constexpr uint32_t CAL_MID_SETTLE_US = 100000;
-constexpr int32_t CAL_CENTER_TOLERANCE = 16;  // Readback check, not rated precision.
+constexpr int32_t CAL_CENTER_TOLERANCE = int32_t(0.05f * SERVO_POSITION_STEPS / 6.283185307f);
 
 // Source policy profiles are metadata, never Feetech P/D register values.
 constexpr uint16_t GAIN_PROFILE_DEFAULT = 400;
@@ -221,6 +221,8 @@ constexpr uint16_t GAIN_PROFILE_WALK = 125;
 constexpr uint8_t SERVO_LIVE_KP = 5;
 // Wait for the EEPROM write to complete before relocking. The wait spans multiple control ticks.
 constexpr uint32_t GAIN_EEPROM_SETTLE_US = 10000;
+constexpr unsigned GAIN_READBACK_RETRIES = 3;  // Shared by the pre-write comparison and final verification.
+constexpr uint32_t GAIN_READBACK_INTERVAL_US = 1000000;
 // QMI8658 CTRL5 on-chip low-pass = anti-alias filter before the MCU reads (the chip runs at ODR code 4,
 // ~448 Hz; with the LPF off, servo-impact vibration above 50 Hz folded into the gyro the policy sees).
 // Bits (datasheet): aLPF_EN 0, aLPF_MODE 2:1, gLPF_EN 4, gLPF_MODE 6:5; mode 00/01/10/11 = 2.66/3.63/5.39/13.37 % of

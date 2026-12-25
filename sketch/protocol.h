@@ -49,7 +49,8 @@ enum ServiceError : uint16_t {
   SERVICE_ID_SHARED = 24,
   // The MCU faulted while the request ran (e.g. a held joint lost feedback): every joint was released and the
   // request stopped where it was.  The fault stays latched until disarm; read the MCU diagnostic for its cause.
-  SERVICE_ABORTED_FAULT = 26  // 25 is reserved.
+  SERVICE_ABORTED_FAULT = 26,  // 25 is reserved.
+  SERVICE_ZERO_TIMEOUT = 27  // The initial zero and three spaced rewrites failed position verification.
 };
 
 // V2 wire values describe device execution; legacy names remain source-compatible.

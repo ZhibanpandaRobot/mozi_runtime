@@ -4,9 +4,7 @@
 const STATUS_POLL_MS = 200;
 const HEARTBEAT_MS = 80;
 const API_TIMEOUT_MS = 1500;
-// Calibration lease is 1.5 s on the runtime (CALIBRATION_HEARTBEAT_TIMEOUT_S): Wi-Fi drops of ~1 s were measured.
-// One renewal may take up to 700 ms and a timed-out renewal is resent at once, so both attempts end inside the lease.
-// Renewal pauses only when the page's own status is older than the lease (the operator would see stale state).
+// Keep renewals and the stale-display cutoff conservative even when the runtime grants a longer torque-off lease.
 const CALIBRATION_HEARTBEAT_TIMEOUT_MS = 700;
 const CALIBRATION_STATUS_MAX_AGE_MS = 1500;
 const STATUS_MAX_AGE_MS = 600;
@@ -69,6 +67,7 @@ const SERVICE_TITLES = {
 };
 const GAIN_ACTIONS = new Set(["gains_read", "gains_write"]);
 const GAIN_REPLY_TIMEOUT_MS = 2500;
+const GAIN_WRITE_REPLY_TIMEOUT_MS = 6500;  // Runtime allows 5 s; leave time for the next status response.
 const IMU_DETAIL_IDS = ["overview-imu-detail", "imu-detail"];
 const CAPTURE_STATES = {draining_mcu: "正在排空 MCU 延迟事件", idle: "未开始", recording: "采集中", draining: "写入剩余记录", complete: "已完成", failed: "写入失败"};
 const CAPTURE_REASONS = {user: "手动停止", duration_limit: "达到时长上限", byte_limit: "达到字节上限", writer_error: "写入错误"};
@@ -84,6 +83,7 @@ const SERVICE_ERRORS = {
   23: "关节超出编码器范围（0–4095），不能保持当前位置上力，请先标零或回中",
   24: "多个舵机共用这个源 ID，无法单独改写（未写入）；请只保留一个舵机在总线上",
   26: "MCU 故障中止（如被保持关节反馈丢失），已释放全部关节；请在链路诊断查看原因并检查硬件后重新进入校准",
+  27: "标零验证超时：间隔 1 秒重写 3 次后，位置仍超出零位 ±0.05 rad，未开启力矩",
 };
 // Valid Feetech bus IDs for the ID write (constants.py SERVO_MAX_DEVICE_ID; 254 is broadcast).
 const SERVO_ID_RANGE = [0, 253];
@@ -445,9 +445,10 @@ async function servo(action, index, gains = {}) {
   renderControls();
   try {
     const confirm = action === "zero" || action === "gains_write" || action === "set_id";
-    const result = await api("servo", {action, index, confirm, ...gains});
+    const result = await api("servo", {action, index, confirm, ...gains},
+      action === "gains_write" ? GAIN_WRITE_REPLY_TIMEOUT_MS : API_TIMEOUT_MS);
     if (generation === calibrationGeneration && state?.mode === "calibrate") {
-      trackedService = {sequence: result.sequence, operation: SERVICE_OPERATIONS[action], index, action};
+      trackedService = {sequence: result.sequence, operation: SERVICE_OPERATIONS[action], index, action, sourceId: gains.source_id};
     }
     text("service-result", `操作 ${result.sequence} 已提交，等待硬件确认，不自动重试。`);
     await refresh();
@@ -482,8 +483,8 @@ async function writeGains(index) {
 }
 
 // Wait for the hardware reply to one submitted operation; the regular status poll updates `state`.
-async function waitForReply(sequence) {
-  const until = performance.now() + GAIN_REPLY_TIMEOUT_MS;
+async function waitForReply(sequence, action) {
+  const until = performance.now() + (action === "gains_write" ? GAIN_WRITE_REPLY_TIMEOUT_MS : GAIN_REPLY_TIMEOUT_MS);
   while (performance.now() < until) {
     if (state?.mode !== "calibrate") return null;
     const reply = state.service_reply;
@@ -493,34 +494,43 @@ async function waitForReply(sequence) {
   return null;
 }
 
-// One joint at a time over the visible group; stops at the first failure and never retries.
+// Serialize writes; only an offline target or a failed pre-write probe is safe to skip.
 async function gainGroup(action) {
   if (gainBatch || !serviceReady()) return;
   const indices = [...document.querySelectorAll("#servo-list tr")].map((row, index) => [row, index])
     .filter(([row]) => !row.hidden).map(([, index]) => index);
   gainBatch = true;
   renderControls();
+  const generation = calibrationGeneration;
+  const offline = [];
   let done = 0, skipped = 0;
+  const summary = () => `完成 ${done} 个关节${skipped ? `，${skipped} 个已一致跳过` : ""}` +
+    (offline.length ? `，${offline.length} 个离线跳过（ID ${offline.join("、")}）` : "");
   try {
     for (const index of indices) {
+      while (!serviceReady() && state?.mode === "calibrate" && generation === calibrationGeneration)
+        await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_MS / 2));
+      if (!serviceReady() || generation !== calibrationGeneration) throw new Error("校准会话已结束，已停止");
+      const name = state.joints[index], id = state.ids[index];
       let gains = {};
       if (action === "gains_write") {
+        if (!(state.recent_servo_mask & (1 << index))) { offline.push(id); continue; }
         gains = gainRequest(index);
         // Already in EEPROM and RAM: nothing to write.
         if (gainsMatch(index, gains)) { skipped += 1; continue; }
       }
-      text("gain-batch-result", `${SERVICE_LABELS[action]} ${state.joints[index]}（${done + skipped + 1}/${indices.length}）…`);
-      while (!serviceReady() && state?.mode === "calibrate") await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_MS / 2));
+      text("gain-batch-result", `${SERVICE_LABELS[action]} ${name}（${done + skipped + offline.length + 1}/${indices.length}）…`);
       const sequence = await servo(action, index, gains);
-      if (sequence === null) throw new Error(`${state.joints[index]} 提交失败，已停止`);
-      const reply = await waitForReply(sequence);
-      if (!reply) throw new Error(`${state.joints[index]} 未收到硬件回复，已停止`);
-      if (reply.error) throw new Error(`${state.joints[index]} 失败：${SERVICE_ERRORS[reply.error] || reply.error}，已停止`);
+      if (sequence === null) throw new Error(`${name} 提交失败，已停止`);
+      const reply = await waitForReply(sequence, action);
+      if (!reply) throw new Error(`${name} 未收到硬件回复，已停止`);
+      if (action === "gains_write" && reply.error === 6) { offline.push(id); continue; }
+      if (reply.error) throw new Error(`${name} 失败：${SERVICE_ERRORS[reply.error] || reply.error}，已停止`);
       done += 1;
     }
-    text("gain-batch-result", `完成 ${done} 个关节${skipped ? `，${skipped} 个已一致跳过` : ""}。`);
+    text("gain-batch-result", `${summary()}。`);
   } catch (error) {
-    text("gain-batch-result", `完成 ${done} 个后中止。`);
+    text("gain-batch-result", `${summary()}，已中止。`);
     showError(error);
   } finally { gainBatch = false; renderControls(); }
 }
@@ -546,6 +556,7 @@ function renderGains(index) {
 }
 
 function resetCalibrationProgress() {
+  if (element("id-confirm").open) element("id-confirm").close("cancel");
   completedServices.clear();
   trackedService = null;
   calibrationGeneration += 1;
@@ -565,6 +576,10 @@ function updateCalibrationProgress() {
   } else if (reply.error === 0 && RELEASE_ACTIONS.has(trackedService.action)) {
     // The MCU released this joint (gain write or single-joint release); it is no longer held.
     for (const action of HOLD_ACTIONS) completedServices.delete(`${trackedService.index}:${action}`);
+    if (trackedService.action === "set_id") {
+      const sourceIndex = state.ids.indexOf(trackedService.sourceId);
+      for (const action of HOLD_ACTIONS) completedServices.delete(`${sourceIndex}:${action}`);
+    }
   } else if (reply.error !== 0) {
     // The MCU releases every held joint on any failed operation; never show stale holds.
     completedServices.clear();
@@ -735,7 +750,8 @@ function render() {
     const onlineCell = element(`online-${index}`);
     const overrange = (state.overrange_joints || []).includes(name);
     onlineCell.classList.toggle("overrange", overrange);
-    onlineCell.textContent = overrange ? "在线 · 超出编码器范围" : state.mask & (1 << index) ? "本周期有效" :
+    onlineCell.textContent = !(state.recent_servo_mask & (1 << index)) ? "离线（2 秒内无反馈）" :
+      overrange ? "在线 · 超出编码器范围" : state.mask & (1 << index) ? "本周期有效" :
       state.feedback_degraded ? "缺帧（沿用旧值）" : "本周期缺帧";
     const tipParts = [];
     const volt = state.servo_voltages_v?.[index];
@@ -770,7 +786,9 @@ function render() {
   else if (state.service_pending) text("service-result", `等待操作 ${state.service_pending.sequence} 的 MCU 回复…`);
   else if (state.service_reply) {
     const reply = state.service_reply;
-    text("service-result", reply.error ? `操作 ${reply.sequence} 被硬件拒绝，错误码 ${reply.error}：${SERVICE_ERRORS[reply.error] || "未知错误"}。请检查后手动重试。` :
+    const label = reply.operation === SERVICE_OPERATIONS.zero ? `ID ${state.ids[reply.index]} 标零` : "操作";
+    text("service-result", reply.error ? `${label} ${reply.sequence} 被硬件拒绝，错误码 ${reply.error}：${SERVICE_ERRORS[reply.error] || "未知错误"}（返回值 ${reply.value}）。请检查后手动重试。` :
+      reply.operation === SERVICE_OPERATIONS.zero ? `${label}已由硬件确认（操作 ${reply.sequence}，零位目标 raw ${reply.value}）；当前${state.held_joints?.includes(reply.index) ? "保持力矩" : "已卸力"}。` :
       reply.gains ? `操作 ${reply.sequence} 已由硬件确认：${state.joints[reply.index]} EEPROM P/D ${reply.gains.eeprom_p}/${reply.gains.eeprom_d}，RAM P/D ${reply.gains.live_p}/${reply.gains.live_d}。` :
       `操作 ${reply.sequence} 已由硬件确认，返回值 ${reply.value}；可继续选择关节操作。`);
   }
@@ -877,6 +895,7 @@ async function refresh() {
     render();
   } catch (error) {
     state = null;
+    for (const row of element("servo-list").rows) row.cells[1].textContent = "连接中断";
     resetCalibrationProgress();
     for (const id of IMU_DETAIL_IDS) detailList(id, [["姿态与传感器", "连接中断，等待有效状态"]]);
     history = [];
@@ -1079,9 +1098,21 @@ element("id-write").addEventListener("click", async () => {
   const ownerOnline = owner >= 0 && Boolean((state.mask ?? 0) & (1 << owner));
   const warning = ownerOnline ? `\n\n注意：ID ${sourceId} 现在是在线关节 ${state.joints[owner]}，改写后它会离线。` +
     "可以先用手转动这个舵机，在关节表里确认角度跟着变的是这个关节。" : "";
-  if (!confirm(`把总线上 ID ${sourceId} 的舵机永久改为 ${name} 的 ID ${targetId}？${warning}`)) return;
-  const sequence = await servo("set_id", index, {source_id: sourceId});
-  if (sequence !== null) text("id-result", `改 ID 操作 ${sequence} 已提交：${sourceId} → ${targetId}（${name}），等待硬件确认。`);
+  const dialog = element("id-confirm");
+  const generation = calibrationGeneration;
+  text("id-question", `把总线上 ID ${sourceId} 的舵机永久改为 ${name} 的 ID ${targetId}？${warning}`);
+  dialog.returnValue = "cancel";
+  dialog.querySelector("form").onsubmit = async (event) => {
+    event.preventDefault();
+    const write = dialog.open && event.submitter?.value === "write";
+    dialog.close();
+    if (!write || generation !== calibrationGeneration || !serviceReady() ||
+        element("id-write").disabled || element("id-source").value !== String(sourceId) ||
+        element("id-joint").value !== String(index)) return;
+    const sequence = await servo("set_id", index, {source_id: sourceId});
+    if (sequence !== null) text("id-result", `改 ID 操作 ${sequence} 已提交：${sourceId} → ${targetId}（${name}），等待硬件确认。`);
+  };
+  dialog.showModal();
 });
 element("gain-write-group").addEventListener("click", () => gainGroup("gains_write"));
 element("id-source").addEventListener("change", () => renderControls());

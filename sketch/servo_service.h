@@ -42,7 +42,8 @@ class ServoService {
   void start(const ServicePacket& request) {
     operation = request;
     stage = PREPARE;
-    repeats = 0;
+    zeroRetries = 0;
+    gainReadRetries = 0;
     probes = 0;
     unlocked = false;
     lockId = MOTOR_IDS[request.index];
@@ -57,7 +58,8 @@ class ServoService {
 
   // Returns true exactly once on completion; the caller releases all joints on error.
   bool advance(FeetechBus& bus, uint32_t& heldMask, ReplyPacket& reply) {
-    if (!running || ((stage == RESET_MID || stage == GAIN_LOCK || stage == ID_LOCK || stage == OFFSET_LOCK) &&
+    if (!running || ((stage == RESET_MID || stage == VERIFY_MID || stage == GAIN_LOCK || stage == ID_LOCK ||
+                      stage == OFFSET_LOCK || stage == GAIN_COMPARE || stage == GAIN_VERIFY) &&
                      static_cast<int32_t>(micros() - nextUs) < 0)) return false;
     reply = {};
     memcpy(reply.magic, REPLY_MAGIC, MAGIC_BYTES);
@@ -86,7 +88,7 @@ class ServoService {
               operation.operation == SET_SERVO_ID ? ID_PROBE_SOURCE : PROBE;
       return false;
     }
-    if (operation.operation == SET_SERVO_ID) return advanceSetId(bus, id, reply);
+    if (operation.operation == SET_SERVO_ID) return advanceSetId(bus, id, heldMask, reply);
     if (stage == PROBE) {
       // Establish contact before any persistent operation, like a manual read-first.
       ++probes;
@@ -120,15 +122,15 @@ class ServoService {
     }
     if (operation.operation == GAINS_WRITE) return advanceGainWrite(bus, id, reply);
     if (stage == RESET_MID) {
-      if (repeats < CAL_MID_REPEATS) {
-        const uint32_t sentUs = micros();  // Space repeats from the send, not from the end of the reply window.
-        bus.resetMid(id);
-        ++repeats;
-        nextUs = sentUs + (repeats == CAL_MID_REPEATS ? CAL_MID_SETTLE_US : CAL_MID_INTERVAL_US);
-        return false;
-      }
-      if (!bus.readRegister(id, FeetechBus::PRESENT, WORD_BYTES, reply.value)) return retryOrFail(reply, SERVICE_MID_READ_FAILED);
-      if (abs(reply.value - int32_t(CAL_HOLD_POS)) > CAL_CENTER_TOLERANCE) return fail(reply, SERVICE_CENTER_FAILED);
+      lastMidUs = micros();
+      bus.resetMid(id);
+      nextUs = lastMidUs + CAL_MID_SETTLE_US;
+      stage = VERIFY_MID;
+      return false;
+    }
+    if (stage == VERIFY_MID) {
+      if (!readPresent(bus, id, reply.value)) return retryOrFail(reply, SERVICE_MID_READ_FAILED);
+      if (abs(reply.value - int32_t(CAL_HOLD_POS)) > CAL_CENTER_TOLERANCE) return retryZero(reply);
       midPosition = reply.value;
       stage = SERVO_MID_SHIFT[operation.index] ? OFFSET_READ : HOLD_CENTER;
       return false;
@@ -139,7 +141,13 @@ class ServoService {
       stage = ENABLE_TORQUE;
       return false;
     }
-    if (!bus.writeVerified(id, FeetechBus::TORQUE, FeetechBus::TORQUE_ON)) return retryOrFail(reply, SERVICE_TORQUE_ON_FAILED);
+    if (operation.operation == ZERO) {
+      // The joint can move while released. Check the final (possibly shifted) zero immediately before torque-on.
+      if (!readPresent(bus, id, reply.value)) return retryOrFail(reply, SERVICE_MID_READ_FAILED);
+      if (abs(reply.value - int32_t(calZeroPosition(operation.index))) > CAL_CENTER_TOLERANCE) return retryZero(reply);
+      // A missing write ACK leaves torque uncertain; do not start another zero cycle in that state.
+      if (!bus.writeVerified(id, FeetechBus::TORQUE, FeetechBus::TORQUE_ON)) return fail(reply, SERVICE_TORQUE_ON_FAILED);
+    } else if (!bus.writeVerified(id, FeetechBus::TORQUE, FeetechBus::TORQUE_ON)) return retryOrFail(reply, SERVICE_TORQUE_ON_FAILED);
     reply.value = operation.operation == JOINT_ENABLE ? presentPosition : calZeroPosition(operation.index);
     heldMask |= 1u << operation.index;
     running = false;
@@ -150,7 +158,7 @@ class ServoService {
   ServicePacket operation = {};
   bool running = false;
   // Stages keep device ordering and delays local to the single bus owner.
-  enum Stage { PREPARE, PROBE, DISABLE_TORQUE, RESET_MID, HOLD_CENTER, HOLD_PRESENT, ENABLE_TORQUE,
+  enum Stage { PREPARE, PROBE, DISABLE_TORQUE, RESET_MID, VERIFY_MID, HOLD_CENTER, HOLD_PRESENT, ENABLE_TORQUE,
                GAIN_COMPARE, GAIN_UNLOCK, GAIN_EEPROM, GAIN_LOCK, GAIN_RAM, GAIN_VERIFY,
                ID_PROBE_SOURCE, ID_CHECK_TARGET, ID_TORQUE_OFF, ID_UNLOCK, ID_WRITE, ID_LOCK, ID_VERIFY,
                OFFSET_READ, OFFSET_UNLOCK, OFFSET_WRITE, OFFSET_LOCK, OFFSET_VERIFY };
@@ -197,9 +205,7 @@ class ServoService {
       return false;
     }
     int32_t offset = 0;
-    if (!bus.readOffset(id, offset) || offset != targetOffset ||
-        !bus.readRegister(id, FeetechBus::PRESENT, WORD_BYTES, reply.value) ||
-        abs(reply.value - int32_t(calZeroPosition(operation.index))) > CAL_CENTER_TOLERANCE) {
+    if (!bus.readOffset(id, offset) || offset != targetOffset) {
       return retryOrFail(reply, SERVICE_OFFSET_VERIFY_FAILED);
     }
     stage = HOLD_CENTER;
@@ -249,7 +255,7 @@ class ServoService {
 
   // SET_SERVO_ID: rewrite the bus ID of the servo answering at sourceId() to the joint's configured ID.  Never
   // writes when another servo already answers at the target ID.  The servo is left torque-off.
-  bool advanceSetId(FeetechBus& bus, uint8_t targetId, ReplyPacket& reply) {
+  bool advanceSetId(FeetechBus& bus, uint8_t targetId, uint32_t& heldMask, ReplyPacket& reply) {
     const uint8_t source = sourceId();
     int32_t value = 0;
     if (stage == ID_PROBE_SOURCE) {
@@ -272,6 +278,9 @@ class ServoService {
     }
     if (stage == ID_TORQUE_OFF) {
       if (!bus.writeVerified(source, FeetechBus::TORQUE, FeetechBus::TORQUE_OFF)) return fail(reply, SERVICE_TORQUE_OFF_FAILED);
+      // The source will disappear at ID_WRITE. Stop watching its hold only after verified torque-off.
+      for (unsigned i = 0; i < MOTOR_COUNT; ++i)
+        if (MOTOR_IDS[i] == source) heldMask &= ~(1u << i);
       stage = ID_UNLOCK;
       return false;
     }
@@ -318,7 +327,7 @@ class ServoService {
     const uint8_t p = requestedP(), d = requestedD();
     if (stage == GAIN_COMPARE) {
       uint8_t currentP = 0, currentD = 0;
-      if (!bus.readGains(id, FeetechBus::PERMANENT_GAINS, currentP, currentD)) return fail(reply, SERVICE_GAIN_READ_FAILED);
+      if (!bus.readGains(id, FeetechBus::PERMANENT_GAINS, currentP, currentD)) return retryGainRead(reply, SERVICE_GAIN_READ_FAILED);
       stage = currentP == p && currentD == d ? GAIN_RAM : GAIN_UNLOCK;
       return false;
     }
@@ -345,21 +354,39 @@ class ServoService {
       stage = GAIN_VERIFY;
       return false;
     }
-    if (!readAllGains(bus, id, reply.value)) return fail(reply, SERVICE_GAIN_READ_FAILED);
+    if (!readAllGains(bus, id, reply.value)) return retryGainRead(reply, SERVICE_GAIN_READ_FAILED);
     const uint32_t expected = uint32_t(p) << GAIN_EEPROM_P_SHIFT | uint32_t(d) << GAIN_EEPROM_D_SHIFT |
                               uint32_t(p) << GAIN_RAM_P_SHIFT | uint32_t(d) << GAIN_RAM_D_SHIFT;
-    if (static_cast<uint32_t>(reply.value) != expected) return fail(reply, SERVICE_GAIN_VERIFY_FAILED);
+    if (static_cast<uint32_t>(reply.value) != expected) return retryGainRead(reply, SERVICE_GAIN_VERIFY_FAILED);
     bus.setCachedGains(operation.index, p, d);
     running = false;
     return true;
   }
 
   Stage stage = PREPARE;
-  unsigned repeats = 0;
+  unsigned zeroRetries = 0;
+  unsigned gainReadRetries = 0;
+  uint32_t lastMidUs = 0;
   unsigned probes = 0;
   uint32_t nextUs = 0;
   int attemptStage = -1;  // Stage the attempts count belongs to (-1: none yet).
   unsigned attempts = 0;
+
+  bool retryGainRead(ReplyPacket& reply, uint16_t error) {
+    if (gainReadRetries == GAIN_READBACK_RETRIES) return fail(reply, error);
+    ++gainReadRetries;
+    nextUs = micros() + GAIN_READBACK_INTERVAL_US;
+    return false;  // Stay in the read-only stage; never replay a persistent write.
+  }
+
+  bool retryZero(ReplyPacket& reply) {
+    if (zeroRetries == CAL_ZERO_MAX_RETRIES) return fail(reply, SERVICE_ZERO_TIMEOUT);
+    ++zeroRetries;
+    attemptStage = -1;
+    nextUs = lastMidUs + CAL_MID_INTERVAL_US;
+    stage = RESET_MID;
+    return false;
+  }
 
   bool fail(ReplyPacket& reply, uint16_t error) {
     reply.error = error;

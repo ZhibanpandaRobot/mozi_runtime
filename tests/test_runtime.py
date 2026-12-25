@@ -4,9 +4,9 @@ from dataclasses import replace
 
 from mozi import wire
 from mozi.constants import (
-    CALIBRATION_HEARTBEAT_TIMEOUT_S,
+    CALIBRATION_HEARTBEAT_TIMEOUT_S, CALIBRATION_RELEASED_TIMEOUT_S,
     MOTOR_TO_ID, NEUTRAL_POSE, NEUTRAL_RAMP_S, COMMAND_TIMEOUT_S,
-    OBSERVATION_DOF_ORDER, SPATIAL_AXES, SERVICE_REPLY_TIMEOUT_S,
+    OBSERVATION_DOF_ORDER, SPATIAL_AXES, SERVICE_REPLY_TIMEOUT_S, VERIFIED_WRITE_REPLY_TIMEOUT_S,
 )
 from mozi.imu import sensor_to_body
 from mozi.runtime import Runtime
@@ -241,6 +241,41 @@ def test_calibration_heartbeat_cannot_revive_expired_lease():
     assert runtime.fault_details["calibration_heartbeat_age_ms"] >= CALIBRATION_HEARTBEAT_TIMEOUT_S * 1000
 
 
+def test_released_calibration_allows_id_write_but_not_torque_on_an_old_heartbeat():
+    runtime, clock = ready_runtime()
+    runtime.set_mode("calibrate")
+    clock.now += 6  # An operator pause longer than the holding lease.
+    runtime.receive(state_packet(sequence=2, flags=wire.BRIDGE_OK | wire.CALIBRATING, mask=wire.ALL_MASK & ~1))
+    runtime.tick()
+    assert runtime.mode == "calibrate"
+    with pytest.raises(ValueError, match="heartbeat required"):
+        runtime.service("zero", 0, True)
+    pending = runtime.service("set_id", 0, confirm=True, source_id=2)
+    runtime.heartbeat()  # An ID write never enables torque.
+    _reply(runtime, pending, wire.SET_SERVO_ID, 0, 12)
+    runtime.service("zero", 0, True)
+    clock.now += CALIBRATION_HEARTBEAT_TIMEOUT_S + 0.01
+    runtime.receive(state_packet(sequence=3, flags=wire.BRIDGE_OK | wire.CALIBRATING))
+    with pytest.raises(ValueError, match="expired"):
+        runtime.heartbeat()  # A pending zero must not use the long timeout before its torque-on reply.
+
+
+@pytest.mark.parametrize("enabled,timeout", [(False, CALIBRATION_RELEASED_TIMEOUT_S),
+                                             (True, CALIBRATION_HEARTBEAT_TIMEOUT_S)])
+def test_calibration_lease_boundary_with_live_mcu_feedback(enabled, timeout):
+    runtime, clock = ready_runtime()
+    runtime.set_mode("calibrate")
+    flags = wire.BRIDGE_OK | wire.CALIBRATING | (wire.ENABLED if enabled else 0)
+    clock.now += timeout
+    runtime.receive(state_packet(sequence=2, flags=flags))
+    runtime.tick()
+    assert runtime.mode == "calibrate"
+    clock.now += 0.01
+    runtime.tick()
+    assert runtime.mode == "disarmed" and runtime.fault == "Calibration heartbeat expired"
+    assert runtime.fault_details["calibration_heartbeat_timeout_ms"] == timeout * 1000
+
+
 def test_calibration_reply_diagnostics_preserve_pending_context():
     runtime, clock = ready_runtime()
     runtime.set_mode("calibrate")
@@ -299,7 +334,7 @@ def test_calibration_ignores_a_fault_flag_from_before_entry():
     # Old firmware never replies to a request the fault stopped: the reply timeout still ends calibration.
     runtime.receive(calibration_state(3, runtime.sequence, wire.IMU_OK | wire.BRIDGE_OK | wire.CALIBRATING |
                                       wire.HARDWARE_READY))
-    runtime.service("zero", 0, True)
+    runtime.service("read", 0)
     runtime.receive(calibration_state(4, runtime.sequence, wire.IMU_OK | wire.BRIDGE_OK | wire.FAULT |
                                       wire.HARDWARE_READY))
     clock.now += SERVICE_REPLY_TIMEOUT_S / 2
@@ -308,6 +343,22 @@ def test_calibration_ignores_a_fault_flag_from_before_entry():
     assert runtime.mode == "calibrate"
     clock.now += SERVICE_REPLY_TIMEOUT_S
     runtime.heartbeat()
+    runtime.tick()
+    assert runtime.mode == "disarmed" and runtime.fault.startswith("Calibration reply timed out")
+
+
+@pytest.mark.parametrize("action,params", [("zero", {}), ("gains_write", {"kp": 5, "kd": 12})])
+def test_verified_write_reply_timeout_with_live_heartbeats(action, params):
+    runtime, clock = ready_runtime()
+    runtime.set_mode("calibrate")
+    _calibrating(runtime, clock)
+    runtime.service(action, 0, True, **params)
+    for _ in range(int(VERIFIED_WRITE_REPLY_TIMEOUT_S)):
+        clock.now += 1
+        runtime.heartbeat()
+        runtime.tick()
+        assert runtime.mode == "calibrate"
+    clock.now += 0.01
     runtime.tick()
     assert runtime.mode == "disarmed" and runtime.fault.startswith("Calibration reply timed out")
 
@@ -568,6 +619,22 @@ def test_direction_input_changes_real_policy_targets():
         runtime.tick()
         outputs.append(list(runtime.targets.values()))
     assert not np.allclose(outputs[0], outputs[1])
+
+
+def test_recent_servo_mask_keeps_missed_frames_for_two_seconds_only():
+    clock = Clock()
+    runtime = Runtime(Bridge(), clock)
+    assert runtime.status()["recent_servo_mask"] == 0
+    runtime.receive(state_packet(sequence=1, mask=1))
+    clock.now += 0.5
+    runtime.receive(state_packet(sequence=2, mask=2))
+    clock.now += 1.5
+    status = runtime.status()
+    assert status["recent_servo_mask"] == 3 and status["mask"] == 2
+    clock.now += 0.001
+    assert runtime.status()["recent_servo_mask"] == 2
+    clock.now += 0.5
+    assert runtime.status()["recent_servo_mask"] == 0
 
 
 def test_status_exposes_missing_joints_and_mcu_diagnostics():
@@ -1067,8 +1134,11 @@ def test_servo_scan_walks_the_bus_and_blocks_shared_ids():
     assert next(entry for entry in found if entry["id"] == _MOTOR_IDS[0])["joint"] == _MOTOR_NAMES[0]
     # A wrong write can be undone: the servo now at joint 0's (online) ID moves on to joint 2's free ID.
     runtime.receive(state_packet(sequence=801, flags=wire.BRIDGE_OK | wire.CALIBRATING, mask=all_online & ~(1 << 2)))
+    _reply(runtime, runtime.service("enable", 0), wire.JOINT_ENABLE, 0, 2048)
+    _reply(runtime, runtime.service("enable", 4), wire.JOINT_ENABLE, 4, 2048)
     pending = runtime.service("set_id", 2, confirm=True, source_id=_MOTOR_IDS[0])
     _reply(runtime, pending, wire.SET_SERVO_ID, 2, _MOTOR_IDS[2])
+    assert runtime.status()["held_joints"] == [4]
     assert next(entry for entry in runtime.status()["servo_scan"]["found"] if entry["id"] == _MOTOR_IDS[2])["joint"] \
         == _MOTOR_NAMES[2]
     # An online joint's ID absent from the scan (never checked for a second servo) is still refused.

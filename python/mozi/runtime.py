@@ -21,7 +21,8 @@ import traceback
 from mozi.constants import (
     MOTOR_TO_ID, LEG_JOINTS, NEUTRAL_POSE, OBSERVATION_DOF_ORDER, GAIN_PROFILE_DEFAULT, GAIN_PROFILE_WALK,
     POLICY_PERIOD_S, POLICY_FALLBACK_PERIOD_S, RT_THREAD_NAME_PERIOD_S, POLICY_APPLY_DELAY_S, POLICY_TARGET_MARGIN_RAD, POLICY_TRIGGER_MIN_US, FEEDBACK_TIMEOUT_S, IMU_TIMEOUT_S, IMU_FUTURE_TOLERANCE_S, PLAY_FALL_ABORT_S, AUTO_POLICY_RAM_GAINS, GYRO_DRIFT_WARN_RAD_S, GYRO_DRIFT_STATIONARY_S, BATTERY_LOW_WARN_V, SERVO_TEMP_WARN_C, CALIBRATION_HEARTBEAT_TIMEOUT_S,
-    SERVICE_REPLY_TIMEOUT_S, COMMAND_TIMEOUT_S, NEUTRAL_RAMP_S, UINT32_MASK, UINT32_HALF_RANGE,
+    CALIBRATION_RELEASED_TIMEOUT_S,
+    SERVICE_REPLY_TIMEOUT_S, VERIFIED_WRITE_REPLY_TIMEOUT_S, COMMAND_TIMEOUT_S, NEUTRAL_RAMP_S, UINT32_MASK, UINT32_HALF_RANGE,
     MICROSECONDS_PER_SECOND, MILLISECONDS_PER_SECOND, IMU_GAP_US, IMU_FROM_STATE,
     TRANSLATION_EPSILON,
     NORMALIZED_COMMAND_LIMIT, VELOCITY_AXES, IMU_MODEL,
@@ -248,6 +249,7 @@ class Runtime:
         self._motor_signs_confirmed = None
         self._mcu_motor_signs = None  # (signs_set, negative mask) from the last telemetry.
         self.servo_missing_counts = [0] * len(_MOTOR_NAMES)
+        self._servo_last_seen = [float("-inf")] * len(_MOTOR_NAMES)
         # Web "scan bus" result (scan_servos): every answering bus ID, refreshed only by a new scan or an ID write.
         self.servo_scan = None
         self._servo_scan_generation = None  # motion_generation the last scan started in (one calibration session).
@@ -339,6 +341,8 @@ class Runtime:
             "command_send_ms": self.command_send_ms,
             "calibration_heartbeat_age_ms": ((now - self.service_at) * MILLISECONDS_PER_SECOND
                                              if self.mode == "calibrate" else None),
+            "calibration_heartbeat_timeout_ms": (self._calibration_timeout_locked(now) * MILLISECONDS_PER_SECOND
+                                                 if self.mode == "calibrate" else None),
             "service_pending": dict(self.service_pending) if self.service_pending else None,
             "service_pending_age_ms": ((now - self.service_pending["sent_at"]) * MILLISECONDS_PER_SECOND
                                        if self.service_pending else None),
@@ -505,15 +509,15 @@ class Runtime:
             self.imu_received_at = 0.0
         # Per-ID bus drop counter (exact across every 100 Hz MCU feedback frame).
         missing_mask = wire.ALL_MASK & ~feedback.mask
-        if missing_mask:
-            for index in range(len(_MOTOR_NAMES)):
-                if missing_mask & (1 << index):
-                    self.servo_missing_counts[index] += 1
-                    if self._playback_stats is not None and self.mode == "play":
-                        sid = _MOTOR_IDS[index]
-                        self._playback_stats["offline_ticks"][sid] = (
-                            self._playback_stats["offline_ticks"].get(sid, 0) + 1
-                        )
+        for index, sid in enumerate(_MOTOR_IDS):
+            if missing_mask & (1 << index):
+                self.servo_missing_counts[index] += 1
+                if self._playback_stats is not None and self.mode == "play":
+                    self._playback_stats["offline_ticks"][sid] = (
+                        self._playback_stats["offline_ticks"].get(sid, 0) + 1
+                    )
+            else:
+                self._servo_last_seen[index] = callback_at
         self._update_gyro_drift_locked(now)
         if not previous or (previous.flags, previous.mask) != (feedback.flags, feedback.mask):
             self.diagnostics.emit("feedback_transition", interval=SUMMARY_PERIOD_S,
@@ -1040,6 +1044,8 @@ class Runtime:
                 else:
                     self.service_reply = reply
                     if reply["operation"] == wire.SET_SERVO_ID and not reply["error"]:
+                        if pending.get("source_id") in _MOTOR_IDS:
+                            self.held_joints.discard(_MOTOR_IDS.index(pending["source_id"]))
                         self._scan_renamed_locked(pending.get("source_id"), reply["index"])
                 self.diagnostics.emit("service_reply", duration_ms=(self.clock() - pending["sent_at"]) * MILLISECONDS_PER_SECOND,
                                       **reply)
@@ -1517,10 +1523,21 @@ class Runtime:
             return
         command.target_angles[name] = command.target_angles[name] + fraction * test["offset"]
 
+    def _calibration_timeout_locked(self, now, operation=None):
+        """Only grant the idle lease on fresh, released MCU feedback and no torque-producing request."""
+        flags = self.feedback.flags if self.feedback else 0
+        if (flags & wire.CALIBRATING and flags & wire.BRIDGE_OK and not flags & (wire.ENABLED | wire.FAULT)
+                and now - self.received_at <= FEEDBACK_TIMEOUT_S and not self.held_joints
+                and operation not in wire.HOLD_OPERATIONS
+                and not (self.service_pending and self.service_pending["operation"] in wire.HOLD_OPERATIONS)):
+            return CALIBRATION_RELEASED_TIMEOUT_S
+        return CALIBRATION_HEARTBEAT_TIMEOUT_S
+
     def heartbeat(self):
         """Renew calibration authorization without enabling normal motion."""
         requested_at = self.clock()
         with self.lock:
+            self._drain_rx_locked()
             if self.mode != "calibrate":
                 self.diagnostics.emit("calibration_heartbeat_rejected", level="WARNING", mode=self.mode,
                                       lock_wait_ms=(self.clock() - requested_at) * MILLISECONDS_PER_SECOND,
@@ -1528,10 +1545,11 @@ class Runtime:
                 raise ValueError("Not in calibration mode")
             now = self.clock()
             gap = now - self.service_at
-            if gap > CALIBRATION_HEARTBEAT_TIMEOUT_S:
+            timeout = self._calibration_timeout_locked(now)
+            if gap > timeout:
                 self._disarm("Calibration heartbeat expired")
                 raise ValueError("Calibration heartbeat expired")
-            if gap >= CALIBRATION_HEARTBEAT_TIMEOUT_S / 2:
+            if gap >= timeout / 2:
                 self.diagnostics.emit("calibration_heartbeat_delayed", level="WARNING", gap_ms=gap * MILLISECONDS_PER_SECOND,
                                       lock_wait_ms=(now - requested_at) * MILLISECONDS_PER_SECOND,
                                       service_pending=dict(self.service_pending) if self.service_pending else None)
@@ -1578,7 +1596,7 @@ class Runtime:
         elif kp is not None or kd is not None:
             raise ValueError("kp/kd are only accepted by gains_write")
         with self.lock:
-            self._check_service_ready_locked()
+            self._check_service_ready_locked(operations[action])
             if action == "gains_write":
                 self._check_gain_write(index, kp, kd)
             if action == "set_id":
@@ -1592,10 +1610,11 @@ class Runtime:
                 self._record_gain_write(index, kp, kd)
             return {"sequence": sequence, "pending": True}
 
-    def _check_service_ready_locked(self):
+    def _check_service_ready_locked(self, operation=None):
         """Under lock: a service request needs calibration mode, a live heartbeat, MCU acknowledgement, no pending."""
         self._drain_rx_locked()
-        if self.mode != "calibrate" or self.clock() - self.service_at > CALIBRATION_HEARTBEAT_TIMEOUT_S:
+        now = self.clock()
+        if self.mode != "calibrate" or now - self.service_at > self._calibration_timeout_locked(now, operation):
             raise ValueError("Calibration heartbeat required")
         if self.service_pending:
             raise ValueError("A service operation is still pending")
@@ -1969,13 +1988,15 @@ class Runtime:
                 emit_summary = True
             if self.mode == "calibrate":
                 mcu_fault = self._calibration_fault_locked()
-                if now - self.service_at > CALIBRATION_HEARTBEAT_TIMEOUT_S:
+                if now - self.service_at > self._calibration_timeout_locked(now):
                     self._disarm("Calibration heartbeat expired")
                 elif mcu_fault and not self.service_pending:
                     # The MCU has released every joint and serves nothing until disarm; a pending request first
                     # gets its error reply (or times out below).
                     self._disarm(mcu_fault)
-                elif self.service_pending and now - self.service_pending["sent_at"] > SERVICE_REPLY_TIMEOUT_S:
+                elif self.service_pending and now - self.service_pending["sent_at"] > (
+                        VERIFIED_WRITE_REPLY_TIMEOUT_S if self.service_pending["operation"] in (wire.ZERO, wire.GAINS_WRITE)
+                        else SERVICE_REPLY_TIMEOUT_S):
                     hint = (" (gain operations need the MCU firmware with GAINS_READ/GAINS_WRITE)"
                             if self.service_pending["operation"] in wire.GAIN_OPERATIONS else "")
                     self._disarm("Calibration reply timed out; inspect hardware before retrying" + hint)
@@ -2287,6 +2308,10 @@ class Runtime:
                                                   self._cached_static_status_json)
         return self._cached_static_status_dict, self._cached_static_status_json
 
+    def _recent_servo_mask(self, now):
+        """Display only: joints heard from in the last two seconds, including between HTTP polls."""
+        return sum(1 << i for i, seen in enumerate(self._servo_last_seen) if now - seen <= 2.0)
+
     def _status_parts(self, timing=None):
         """Snapshot lightweight state under lock, then assemble dynamic + cached static parts outside lock."""
         if timing is not None:
@@ -2304,6 +2329,7 @@ class Runtime:
             if self.accel_calibration.collecting and now - self.imu_received_at > IMU_TIMEOUT_S:
                 self.accel_calibration.fail_capture("IMU stream timed out")
             feedback = self.feedback
+            recent_servo_mask = self._recent_servo_mask(now)
             base_blockers = self._health_blockers()
             walk_blockers = self._walk_blockers(base_blockers=base_blockers, now=now)
             play_blockers = self._play_blockers(base_blockers=base_blockers, now=now)
@@ -2467,6 +2493,7 @@ class Runtime:
             "servo_gains": servo_gains,
             "live_gains_active": live_gains_active,
             "servo_missing_counts": servo_missing_counts,
+            "recent_servo_mask": recent_servo_mask,
             "servo_voltages_v": servo_voltages_v,
             "servo_temps_c": servo_temps_c,
             "servo_loads_pct": servo_loads_pct,
@@ -2505,6 +2532,7 @@ class Runtime:
                                   if self.moves["walk"].state == MoveState.ACTIVE else "starting"),
                     feedback_age_ms=round((now - self.received_at) * MILLISECONDS_PER_SECOND, 1) if feedback else None,
                     mask=feedback.mask if feedback else 0, imu_ready=self.fusion.ready,
+                    recent_servo_mask=self._recent_servo_mask(now),
                     enabled=bool(feedback and feedback.flags & wire.ENABLED),
                     hardware_ready=bool(feedback and feedback.flags & wire.HARDWARE_READY),
                 )

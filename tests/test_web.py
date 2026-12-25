@@ -16,7 +16,7 @@ from test_runtime import ready_runtime
 ROOT = Path(__file__).resolve().parents[1]
 CHROME = shutil.which("google-chrome") or shutil.which("chromium")
 BROWSER_TIMEOUT_S = 30
-VIRTUAL_TIME_MS = 14000
+VIRTUAL_TIME_MS = 18000  # Includes a delayed gain-write reply during a batch.
 
 
 @pytest.mark.skipif(not CHROME, reason="Chrome/Chromium is required for browser interaction checks")

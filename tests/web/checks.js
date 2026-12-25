@@ -22,6 +22,13 @@ async function waitFor(check, message) {
 async function checkWorkbench() {
   await pause(POLL_WAIT_MS);
   assert(document.querySelectorAll("#servo-list tr").length === window.mockState.joints.length, "one row per joint");
+  const recent = window.mockState.recent_servo_mask;
+  window.mockState.recent_servo_mask = 1;
+  await pause(POLL_WAIT_MS);
+  const rows = document.querySelector("#servo-list").rows;
+  assert(!rows[0].cells[1].textContent.includes("离线") && rows[1].cells[1].textContent.includes("离线"),
+    "a joint without recent feedback is labelled offline");
+  window.mockState.recent_servo_mask = recent;
   assert(document.querySelector("#target-0").textContent === "—", "disarmed targets are inactive");
   assert(document.body.textContent.includes("mozi-chain-v5"), "diagnostic build identity visible");
   click("#export-status");
@@ -196,7 +203,7 @@ async function checkWorkbench() {
   assert(document.querySelectorAll("#servo-list tr:not([hidden])").length === 6, "joint group filter");
   assert(completed("zero", 1), "filtering does not clear completion");
   await checkGains();
-  assert(completed("zero", 1), "gain operations on other joints keep holds");
+  assert(!completed("zero", 1), "a failed MCU probe still clears holds when the gain batch continues");
   await checkIdScan();
   click("#exit-cal");
   await pause();
@@ -265,17 +272,34 @@ async function checkGains() {
   assert(document.querySelector("#gains-6").textContent === "32/30 · 32/30", "EEPROM and RAM pairs shown");
   assert(document.querySelector("#gains-6").classList.contains("gain-warn"), "P differing from the expected value is flagged");
   document.querySelector("#gain-kp").value = "5";
+  window.mockServiceAutoReply = false;
   click("#gain-write-group");
+  await waitFor(() => window.mockState.service_pending?.operation === 4, "first group write is pending");
+  await pause(3100);  // Beyond the old 2.5 s batch cutoff.
+  assert(gainCalls("gains_write").length === 1, "a delayed gain reply never resubmits or advances the batch");
+  const online = window.mockState.recent_servo_mask;
+  window.mockState.recent_servo_mask &= ~(1 << 7);
+  window.mockState.servo_gains[7] = {known: false};  // Offline + blank Kd must not abort the remaining group.
+  window.mockReplyService();
+  await waitFor(() => window.mockState.service_pending?.index === 8, "joint that went offline is skipped");
+  assert(completed("zero", 1), "a normal write and local offline skip preserve other joints' holds");
+  window.mockServiceAutoReply = true;
+  window.mockReplyService(6);  // Dropped between the presence check and MCU pre-write probe.
   await gainBatchDone();
   const writes = gainCalls("gains_write");
-  assert(writes.length === 6 && writes.every((call) => call.body.kp === 5 && call.body.kd === 30 && call.body.confirm === true),
+  assert(writes.map((call) => call.body.index).join() === "6,8,9,10,11" &&
+    writes.every((call) => call.body.kp === 5 && call.body.kd === 30 && call.body.confirm === true),
     "blank Kd keeps each joint's read D; writes are confirmed");
   assert(document.querySelector("#gains-6").textContent === "5/30 · 5/30" &&
     !document.querySelector("#gains-6").classList.contains("gain-warn"), "written gains shown without warning");
+  assert(document.querySelector("#gain-batch-result").textContent.includes("2 个离线跳过"), "both offline skips are reported");
+  window.mockState.recent_servo_mask &= ~(1 << 8);
+  await pause(POLL_WAIT_MS);
   click("#gain-write-group");
   await gainBatchDone();
-  assert(gainCalls("gains_write").length === 6, "matching gains are skipped, never rewritten");
+  assert(gainCalls("gains_write").length === 5, "matching gains are skipped, never rewritten");
   assert(document.querySelector("#gain-batch-result").textContent.includes("跳过"), "skips are reported");
+  window.mockState.recent_servo_mask = online;
   window.mockGains[7] = [5, 30, 32, 30];
   serviceButton("gains_read", 7).click();
   await pause();
@@ -304,6 +328,19 @@ async function checkIdScan() {
   source.value = "2";
   source.dispatchEvent(new Event("change"));
   assert(!write.disabled, "choosing a scanned servo enables the write");
+  const writes = () => window.mockCalls.filter((call) => call.body?.action === "set_id");
+  write.click();
+  const start = window.mockCalls.length;
+  await waitFor(() => window.mockCalls.slice(start).some((call) => call.url === "/api/cal/heartbeat"),
+    "calibration heartbeat continues during ID confirmation");
+  assert(document.querySelector("#id-confirm").open && !writes().length, "confirmation has not submitted a write");
+  click("#id-confirm [value=cancel]");
+  await pause();
+  assert(!writes().length, "cancel leaves EEPROM untouched");
+  write.click();
+  click("#id-confirm [value=write]");
+  await waitFor(() => writes().length === 1, "confirmed ID write is submitted once");
+  assert(writes()[0].body.source_id === 2 && writes()[0].body.index === 0, "confirmed source and target");
   window.mockState.mask = mask;
   await pause(POLL_WAIT_MS);
 }

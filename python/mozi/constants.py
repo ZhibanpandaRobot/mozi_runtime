@@ -296,13 +296,14 @@ GYRO_DRIFT_STATIONARY_S = 2.0
 # Hardware health warning thresholds surfaced in the UI (informational; never override MCU limits).
 BATTERY_LOW_WARN_V = 7.2
 SERVO_TEMP_WARN_C = 65
-# Web calibration lease: no /api/cal/heartbeat for this long releases every joint.  1.5 s tolerates typical Wi-Fi
-# drops (heartbeats up to 245 ms apart, link outages of ~1 s).  Calibration never moves
-# a joint on its own; held joints only keep their position until the lease ends.
+# Web calibration lease while holding, about to enable torque, or missing fresh MCU confirmation.
 CALIBRATION_HEARTBEAT_TIMEOUT_S = 1.5
+# Operator setup / numbering with fresh calibration feedback reporting all joints released.
+CALIBRATION_RELEASED_TIMEOUT_S = 30.0
 # MCU staleness for Linux MAINTENANCE commands (sketch SERVICE_STALE_US); the runtime sends one every tick.
 MCU_SERVICE_STALE_S = 0.25
 SERVICE_REPLY_TIMEOUT_S = 1.0
+VERIFIED_WRITE_REPLY_TIMEOUT_S = 5.0  # ZERO / GAINS_WRITE: three 1 s retries plus readback and bridge latency.
 COMMAND_TIMEOUT_S = 0.3  # Lost browser input zeros velocity, not motor torque.
 NEUTRAL_RAMP_S = 2.0
 WORKER_JOIN_TIMEOUT_S = 2.0
