@@ -52,6 +52,8 @@ The Python wheel is a **runtime library for development and integration**, not a
 
 ## Documentation
 
+**Required reading before use:** Please read the entire [MOZI Runtime Wiki](https://github.com/ZhibanpandaRobot/mozi_runtime/wiki) carefully.
+
 - [English documentation](docs/en/index.md) · [中文文档](docs/zh/索引.md)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Versioning](docs/en/versioning.md)
 - [Licenses and provenance](THIRD_PARTY_NOTICES.md)
