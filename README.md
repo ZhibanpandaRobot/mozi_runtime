@@ -40,7 +40,7 @@ This repository contains the Arduino App Lab application, firmware, deployment t
 
 | Goal | Guide |
 | --- | --- |
-| Flash the Arduino UNO Q image | [Image flashing guide](docs/en/moziImageFlash.md) · [中文](docs/zh/镜像烧录.md) |
+| Flash the Arduino UNO Q image | [Image flashing guide](docs/en/moziImageFlash.md) · [中文](docs/zh/镜像烧录.md) · [Video tutorial: Image flashing and software setup (Bilibili)](https://www.bilibili.com/video/BV1Uk2MzzEoX/) |
 | Install, calibrate and deploy policies to the robot | [Deployment](docs/en/deployment.md) |
 | Understand the control loop, communication and diagnostics | [Runtime architecture](docs/en/architecture.md) |
 | Understand policy bundles and compatibility | [Policy format](docs/en/policy-format.md) |
