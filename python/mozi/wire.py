@@ -53,12 +53,15 @@ POLICY, CALIBRATE = TIMED_TARGET, MAINTENANCE
 # Joint service operations (sketch/protocol.h Operation).  JOINT_ENABLE holds the present position with torque;
 # JOINT_RELEASE turns one joint's torque off.  SET_SERVO_ID rewrites the bus ID of the servo answering at the request
 # value (its current ID) to the joint's configured ID.  SCAN_IDS probes bus IDs from the request value (read-only,
-# index ignored; see decode_scan).  All run only in MAINTENANCE (web calibration) mode.
-ZERO, CENTER, READ, GAINS_READ, GAINS_WRITE, JOINT_ENABLE, JOINT_RELEASE, SET_SERVO_ID, SCAN_IDS = range(9)
+# index ignored; see decode_scan).  RESET_SERVO sends the Feetech factory-reset instruction to the request bus ID
+# (index ignored) and requires a fresh scan afterwards.  All run only in MAINTENANCE (web calibration) mode.
+ZERO, CENTER, READ, GAINS_READ, GAINS_WRITE, JOINT_ENABLE, JOINT_RELEASE, SET_SERVO_ID, SCAN_IDS, RESET_SERVO = (
+    range(10))
 # ENABLED is an overall MCU flag, not individual torque readback.
 IMU_OK, ENABLED, BRIDGE_OK, CALIBRATING, FAULT, HARDWARE_READY, FEEDBACK_DEGRADED = 1, 2, 4, 8, 16, 32, 64
 MODES = (DISARM, ARM, TIMED_TARGET, HOLD, MAINTENANCE)
-OPERATIONS = (ZERO, CENTER, READ, GAINS_READ, GAINS_WRITE, JOINT_ENABLE, JOINT_RELEASE, SET_SERVO_ID, SCAN_IDS)
+OPERATIONS = (ZERO, CENTER, READ, GAINS_READ, GAINS_WRITE, JOINT_ENABLE, JOINT_RELEASE, SET_SERVO_ID, SCAN_IDS,
+              RESET_SERVO)
 # A successful reply to one of these leaves the joint torqued (held); RELEASE_OPERATIONS leave it limp.
 HOLD_OPERATIONS = (ZERO, CENTER, JOINT_ENABLE)
 RELEASE_OPERATIONS = (JOINT_RELEASE, GAINS_WRITE, SET_SERVO_ID)
@@ -397,8 +400,10 @@ GAIN_RAM_P_SHIFT = 2 * GAIN_BYTE_BITS
 GAIN_RAM_D_SHIFT = 3 * GAIN_BYTE_BITS
 GAINS_REQUEST_MAX = 0xFFFF  # Largest GAINS_WRITE request value (two gain bytes).
 # SCAN_IDS reply value (sketch/protocol.h SCAN_*): bus ID in the low byte, flags, raw present position word on top.
+# With SCAN_STATUS set, that high word is the raw servo error status byte instead of a position.
 SCAN_ID_MASK = 0xFF
-SCAN_FOUND, SCAN_SHARED, SCAN_UNSTABLE, SCAN_DEVICE_ERROR, SCAN_POSITION = 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12
+SCAN_FOUND, SCAN_SHARED, SCAN_UNSTABLE, SCAN_DEVICE_ERROR, SCAN_POSITION, SCAN_STATUS = (
+    1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13)
 SCAN_POSITION_SHIFT = 16
 SCAN_POSITION_SIGN = 0x8000  # Sign-magnitude position word (sketch/mozi_config.h SERVO_POSITION_SIGN).
 
@@ -406,12 +411,12 @@ SCAN_POSITION_SIGN = 0x8000  # Sign-magnitude position word (sketch/mozi_config.
 def encode_service(sequence, operation, index, value=0):
     """Encode one joint service request.
 
-    Only GAINS_WRITE (gain pair, see encode_gains), SET_SERVO_ID (the servo's current bus ID) and SCAN_IDS (the
-    first bus ID to probe) carry a value.
+    Only GAINS_WRITE (gain pair, see encode_gains), SET_SERVO_ID / RESET_SERVO (the servo's current bus ID) and
+    SCAN_IDS (the first bus ID to probe) carry a value.
     """
     if type(index) is not int or not 0 <= index < COUNT or operation not in OPERATIONS:
         raise ValueError("Invalid service operation or joint index")
-    if operation in (SET_SERVO_ID, SCAN_IDS):
+    if operation in (SET_SERVO_ID, SCAN_IDS, RESET_SERVO):
         if type(value) is not int or not 0 <= value <= SERVO_MAX_DEVICE_ID:
             raise ValueError("Invalid servo bus ID")
         return SERVICE.pack(SERVICE_MAGIC, sequence & UINT32_MASK, operation, index, 0, value)
@@ -438,10 +443,11 @@ def decode_scan(value):
     """SCAN_IDS reply value: the ID it stopped at, whether it answered, and what the answers looked like."""
     value &= UINT32_MASK
     raw = value >> SCAN_POSITION_SHIFT
+    status = (raw & 0xFF) if value & SCAN_STATUS else None
     position = (-(raw & ~SCAN_POSITION_SIGN) if raw & SCAN_POSITION_SIGN else raw) if value & SCAN_POSITION else None
     return {"id": value & SCAN_ID_MASK, "found": bool(value & SCAN_FOUND), "shared": bool(value & SCAN_SHARED),
             "unstable": bool(value & SCAN_UNSTABLE), "device_error": bool(value & SCAN_DEVICE_ERROR),
-            "position": position}
+            "position": position, "status": status}
 
 
 def decode_reply(payload):

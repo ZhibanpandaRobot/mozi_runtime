@@ -137,6 +137,19 @@ def test_gain_service_value_round_trip():
             wire.encode_service(1, operation, 0, value)
 
 
+def test_reset_service_and_scan_error_status_round_trip():
+    packed = wire.encode_service(2, wire.RESET_SERVO, 0, 1)
+    assert wire.RESET_SERVO == 9 and wire.RESET_SERVO in wire.OPERATIONS
+    assert wire.SERVICE.unpack(packed)[2:] == (wire.RESET_SERVO, 0, 0, 1)
+    for value in (254, -1):
+        with pytest.raises(ValueError):
+            wire.encode_service(1, wire.RESET_SERVO, 0, value)
+    decoded = wire.decode_scan(1 | wire.SCAN_FOUND | wire.SCAN_DEVICE_ERROR | wire.SCAN_STATUS |
+                               (0x22 << wire.SCAN_POSITION_SHIFT))
+    assert decoded == {"id": 1, "found": True, "shared": False, "unstable": False,
+                       "device_error": True, "position": None, "status": 0x22}
+
+
 def test_overrange_mask_is_decoded_and_must_be_online():
     values = list(wire.STATE.unpack(state_packet()))
     overrange_index = wire.STATE_HEADER_FIELDS + wire.STATE_COUNTER_COUNT - 1

@@ -488,9 +488,11 @@ static void controlTask(void*, void*, void*) {
         const bool stillActive = command.mode == MAINTENANCE && micros() - hostReceivedUs <= SERVICE_STALE_US;
         k_mutex_unlock(&commandMutex);
         if (result.error) calibration.relock(bus);
-        // An ID write (even a failed one past the write stage) can move a servo between joints: preflight every
-        // joint again at the next disarm so the renamed or newly answering servo gets its EEPROM gains checked.
-        if (result.operation == SET_SERVO_ID) { commissionedMask = 0; commissioned = false; commissionIndex = 0; }
+        // An ID write (even a failed one past the write stage) or factory reset can move/change a servo between
+        // joints: preflight every joint again at the next disarm so its EEPROM gains are checked.
+        if (result.operation == SET_SERVO_ID || result.operation == RESET_SERVO) {
+          commissionedMask = 0; commissioned = false; commissionIndex = 0;
+        }
         if (result.error || !stillActive || !atomic_get(&bridgeReady)) {
           bus.torque(0); heldMask = 0;
           if (!result.error) result.error = SERVICE_HOST_LOST;

@@ -493,7 +493,7 @@ static ReplyPacket runService(FeetechBus& bus, ServoService& service, uint8_t op
   request.value = value;
   ReplyPacket reply = {};
   service.start(request);
-  for (unsigned tick = 0; tick < (operation == GAINS_WRITE ? 500u : 50u); ++tick) {
+  for (unsigned tick = 0; tick < (operation == GAINS_WRITE ? 500u : operation == RESET_SERVO ? 100u : 50u); ++tick) {
     if (service.advance(bus, held, reply)) return reply;
     delay(10);
   }
@@ -673,6 +673,7 @@ struct FakeIdServo {
   std::map<uint8_t, uint8_t> regs = {{0x05, 1}, {0x28, 1}, {0x37, 1}, {0x38, 0x00}, {0x39, 0x08}};
   bool otherAtTarget = false;  // Simulate a second servo already answering at the target ID.
   uint8_t target = 0;
+  uint8_t torqueReadStatus = 0;  // Nonzero: answer torque readbacks with this raw error status.
   unsigned idWrites = 0;
   void install() {
     Serial1.respond = [this](const auto& sent) {
@@ -696,7 +697,7 @@ struct FakeIdServo {
       if (sent[4] == 0x02) {
         std::vector<uint8_t> payload;
         for (unsigned byte = 0; byte < sent[6]; ++byte) payload.push_back(regs[sent[5] + byte]);
-        response(id, payload);
+        response(id, payload, sent[5] == FeetechBus::TORQUE ? torqueReadStatus : 0);
       }
     };
   }
@@ -742,6 +743,13 @@ static void testSetServoId(FeetechBus& bus) {
   absent.install();
   reply = runService(bus, service, SET_SERVO_ID, 1, held);
   assert(reply.error == SERVICE_PROBE_FAILED && absent.idWrites == 0);
+  // A torque-off readback rejected with a servo error status reports that raw byte as the failure detail.
+  FakeIdServo torqueError;
+  torqueError.torqueReadStatus = 0x22;
+  torqueError.install();
+  reply = runService(bus, service, SET_SERVO_ID, 1, held);
+  assert(reply.error == SERVICE_TORQUE_OFF_FAILED && reply.value == 0x22 &&
+         torqueError.id == 1 && torqueError.idWrites == 0);
   assert(validServiceValue(SET_SERVO_ID, 1) && validServiceValue(SET_SERVO_ID, SERVO_MAX_DEVICE_ID) &&
          !validServiceValue(SET_SERVO_ID, SERVO_MAX_DEVICE_ID + 1) && !validServiceValue(SET_SERVO_ID, -1));
   Serial1.respond = nullptr;
@@ -751,6 +759,7 @@ static void testSetServoId(FeetechBus& bus) {
 struct FakeScanBus {
   std::vector<std::pair<uint8_t, uint16_t>> servos;  // (bus ID, present position word).
   std::set<uint8_t> collide;  // IDs whose overlapping replies arrive as one corrupt frame instead of two frames.
+  std::map<uint8_t, uint8_t> errorStatus;  // IDs whose position reads answer with this raw error status.
   unsigned idWrites = 0;
   void install() {
     Serial1.respond = [this](const auto& sent) {
@@ -760,6 +769,10 @@ struct FakeScanBus {
       std::vector<uint16_t> positions;
       for (const auto& [id, position] : servos) if (id == sent[2]) positions.push_back(position);
       if (positions.empty()) return;
+      if (errorStatus.count(sent[2])) {
+        response(sent[2], {uint8_t(positions[0] & 0xFF), uint8_t(positions[0] >> 8)}, errorStatus[sent[2]]);
+        return;
+      }
       if (positions.size() > 1 && collide.count(sent[2])) {
         response(sent[2], {uint8_t(positions[0] & 0xFF), uint8_t(positions[0] >> 8)}, 0, true);
         return;
@@ -805,6 +818,63 @@ static void testScanIds(FeetechBus& bus) {
   assert(reply.error == SERVICE_ID_SHARED && fake.idWrites == 0);
   assert(validServiceValue(SCAN_IDS, 0) && validServiceValue(SCAN_IDS, SERVO_MAX_DEVICE_ID) &&
          !validServiceValue(SCAN_IDS, SERVO_MAX_DEVICE_ID + 1) && !validServiceValue(SCAN_IDS, -1));
+  // A device-error scan carries the raw status byte in the high half word instead of a position.
+  FakeScanBus faulty;
+  faulty.servos = {{2, 100}};
+  faulty.errorStatus = {{2, 0x22}};
+  faulty.install();
+  reply = runService(bus, service, SCAN_IDS, 2, held);
+  const uint32_t faultyValue = uint32_t(reply.value);
+  assert((faultyValue & SCAN_ID_MASK) == 2 && (faultyValue & SCAN_FOUND) && (faultyValue & SCAN_DEVICE_ERROR) &&
+         (faultyValue & SCAN_STATUS) && !(faultyValue & SCAN_POSITION) &&
+         (faultyValue >> SCAN_POSITION_SHIFT) == 0x22);
+  Serial1.respond = nullptr;
+}
+
+// RESET_SERVO: one probe, the Feetech factory RESET, a settle wait and a fresh-scan requirement at the host.
+static void testResetServo(FeetechBus& bus) {
+  ServoService service;
+  ReplyPacket reply = {};
+  uint32_t held = 0;
+  FakeIdServo servo;
+  servo.install();
+  const auto start = Serial1.packets.size();
+  reply = runService(bus, service, RESET_SERVO, 1, held);
+  assert(reply.error == 0 && reply.operation == RESET_SERVO && reply.value == 1 && held == 0);
+  bool sentReset = false;
+  for (unsigned index = start; index < Serial1.packets.size(); ++index) {
+    assert(Serial1.packets[index][4] == FeetechBus::READ_REGISTER ||
+           Serial1.packets[index][4] == FeetechBus::RESET_SERVO);
+    if (Serial1.packets[index][4] == FeetechBus::RESET_SERVO) {
+      assert(Serial1.packets[index][2] == 1);
+      sentReset = true;
+    }
+  }
+  assert(sentReset && servo.id == 1 && servo.idWrites == 0);
+  // A held joint blocks the reset before any bus transaction.
+  held = 1;
+  const auto blocked = Serial1.packets.size();
+  reply = runService(bus, service, RESET_SERVO, 1, held);
+  assert(reply.error == SERVICE_RESET_BLOCKED && Serial1.packets.size() == blocked);
+  held = 0;
+  // Shared and missing source IDs are refused before the reset instruction is sent.
+  FakeScanBus shared;
+  shared.servos = {{1, 2048}, {1, 1000}};
+  shared.install();
+  reply = runService(bus, service, RESET_SERVO, 1, held);
+  assert(reply.error == SERVICE_ID_SHARED && shared.idWrites == 0);
+  shared.servos.clear();
+  reply = runService(bus, service, RESET_SERVO, 1, held);
+  assert(reply.error == SERVICE_PROBE_FAILED);
+  assert(validServiceValue(RESET_SERVO, 0) && validServiceValue(RESET_SERVO, SERVO_MAX_DEVICE_ID) &&
+         !validServiceValue(RESET_SERVO, SERVO_MAX_DEVICE_ID + 1) && !validServiceValue(RESET_SERVO, -1));
+  // A READ rejected with a servo error status reports the raw byte as the failure detail.
+  Serial1.respond = [](const auto& sent) {
+    if (sent[4] == FeetechBus::READ_REGISTER)
+      response(sent[2], {uint8_t(2048 & 0xFF), uint8_t(2048 >> 8)}, 0x12);
+  };
+  reply = runService(bus, service, READ, 0, held);
+  assert(reply.error == SERVICE_READBACK_FAILED && reply.value == 0x12);
   Serial1.respond = nullptr;
 }
 
@@ -1115,6 +1185,7 @@ int main() {
   testJointEnableRelease(bus);
   testSetServoId(bus);
   testScanIds(bus);
+  testResetServo(bus);
   testOverrangeZero(bus);
   testShiftedZero(bus);
   testZeroAfterTurns(bus);

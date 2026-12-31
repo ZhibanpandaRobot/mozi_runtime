@@ -19,6 +19,7 @@ class FeetechBus {
   static constexpr uint8_t GOAL = 0x2A;
   static constexpr uint8_t PRESENT = 0x38;
   static constexpr uint8_t PRESENT_VOLTAGE_TEMP = 0x3E;  // 0x3E: 0.1 V (1B), 0x3F: temp C (1B).
+  static constexpr uint8_t STATUS = 0x41;  // 0=normal; 1 voltage, 2 encoder, 4 overheat, 8 overcurrent, 32 overload.
   static constexpr uint8_t PERMANENT_GAINS = 0x15;  // 21: P (EEPROM), 22: D.
   static constexpr uint8_t EEPROM_LOCK = 0x37;  // 0 = EEPROM writable, 1 = locked.
   static constexpr uint8_t SERVO_ID = 0x05;  // EEPROM: the servo's bus ID (written only by SET_SERVO_ID).
@@ -30,6 +31,7 @@ class FeetechBus {
   // Wire format: FF FF ID LENGTH INSTRUCTION/ERROR PARAMS CHECKSUM.
   static constexpr uint8_t HEADER = 0xFF, BROADCAST_ID = 0xFE, MAX_DEVICE_ID = SERVO_MAX_DEVICE_ID;
   static constexpr uint8_t READ_REGISTER = 0x02, WRITE_REGISTER = 0x03, RESET_MID = 0x0B;
+  static constexpr uint8_t RESET_SERVO = 0x06;  // Factory reset instruction: control table returns to defaults.
   static constexpr uint8_t SYNC_READ = 0x82, SYNC_WRITE = 0x83;
   static constexpr unsigned ID_OFFSET = 2, LENGTH_OFFSET = 3, STATUS_OFFSET = 4, PAYLOAD_OFFSET = 5;
   static constexpr unsigned PACKET_OVERHEAD = 6;  // Includes checksum, excludes params.
@@ -129,6 +131,9 @@ class FeetechBus {
 
   // Joints of the last feedback() that answered with a position outside the encoder range (subset of its mask).
   uint32_t overrangeMask() const { return overrange; }
+  // Raw error-status byte seen in the last bus transaction, including frames that were rejected because the
+  // status was nonzero.  0 means no such frame was seen.  The service layer uses this as failure detail.
+  uint8_t transactionStatus() const { return transactionStatus_; }
 
   // Return a freshness mask; duplicate/error frames cannot make missing joints valid.  An over-range joint stays
   // in the mask (it answered) and is reported through overrangeMask().  A checksummed reply with an error status is a
@@ -137,6 +142,7 @@ class FeetechBus {
                     uint16_t* rawPositions = nullptr, uint16_t* rawSpeeds = nullptr,
                     uint16_t* rawLoads = nullptr, int16_t* loadPermille = nullptr) {
     drain();
+    transactionStatus_ = 0;
     uint8_t parameters[ADDRESS_WIDTH_BYTES + MOTOR_COUNT] = {PRESENT, FEEDBACK_BYTES};
     memcpy(parameters + ADDRESS_WIDTH_BYTES, MOTOR_IDS, MOTOR_COUNT);
     send(BROADCAST_ID, SYNC_READ, parameters, sizeof(parameters));
@@ -180,6 +186,7 @@ class FeetechBus {
   bool readRegister(uint8_t id, uint8_t address, unsigned width, int32_t& value) {
     if (id > MAX_DEVICE_ID || (width != 1 && width != WORD_BYTES)) return false;
     drain();
+    transactionStatus_ = 0;
     const uint8_t parameters[] = {address, static_cast<uint8_t>(width)};
     send(id, READ_REGISTER, parameters, sizeof(parameters));
     const uint32_t deadline = micros() + SERVO_REPLY_US;
@@ -202,6 +209,7 @@ class FeetechBus {
     positionValid = deviceError = false;
     if (id > MAX_DEVICE_ID) return Probe::None;
     drain();
+    transactionStatus_ = 0;
     const uint8_t parameters[] = {PRESENT, static_cast<uint8_t>(WORD_BYTES)};
     send(id, READ_REGISTER, parameters, sizeof(parameters));
     const uint32_t deadline = micros() + SERVO_REPLY_US;
@@ -272,6 +280,15 @@ class FeetechBus {
   void resetMid(uint8_t id) {
     drain();
     send(id, RESET_MID, nullptr, 0);
+    finishWriteReply();
+  }
+
+  // Send the Feetech RESET instruction.  The servo's control table returns to factory defaults (some models
+  // also restore ID/baud), so callers must rescan afterwards.  The instruction may have no immediate reply.
+  void resetServo(uint8_t id) {
+    drain();
+    transactionStatus_ = 0;
+    send(id, RESET_SERVO, nullptr, 0);
     finishWriteReply();
   }
 
@@ -359,6 +376,7 @@ class FeetechBus {
  private:
   ServoFeedbackStats feedbackCounters = {};
   uint32_t overrange = 0;
+  uint8_t transactionStatus_ = 0;
   uint32_t negativeSigns = DEFAULT_NEGATIVE_SIGN_MASK;
   uint8_t input[RECEIVE_BUFFER_BYTES] = {};
   unsigned used = 0;
@@ -466,6 +484,7 @@ class FeetechBus {
       if (checksum != BYTE_MASK) { if (stats) ++stats->checksumErrors; continue; }
       if (input[STATUS_OFFSET] != 0) {
         if (stats) ++stats->deviceErrors;
+        transactionStatus_ |= input[STATUS_OFFSET];
         if (!status) continue;
       }
       if (total - PACKET_OVERHEAD > MAX_PAYLOAD_BYTES) { if (stats) ++stats->lengthErrors; continue; }

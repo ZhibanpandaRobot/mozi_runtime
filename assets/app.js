@@ -49,7 +49,8 @@ const POLICY_NAMES = {inactive: "策略未启动", starting: "策略启动中", 
 // enable / release: single-joint torque on (hold the present position) / off, calibration mode only.
 // set_id: rewrite the bus ID of the servo answering at source_id to the joint's configured ID (toolbar, not a row button).
 // scan (8): read-only bus scan driven by the runtime (POST /api/servo/scan), results in state.servo_scan.
-const SERVICE_OPERATIONS = {zero: 0, center: 1, read: 2, gains_read: 3, gains_write: 4, enable: 5, release: 6, set_id: 7};
+const SERVICE_OPERATIONS = {zero: 0, center: 1, read: 2, gains_read: 3, gains_write: 4, enable: 5, release: 6, set_id: 7,
+  reset: 9};
 const SCAN_OPERATION = 8;
 const SCAN_STATES = {running: "扫描中", done: "扫描完成", failed: "扫描失败", cancelled: "扫描已取消"};
 const SERVICE_LABELS = {enable: "使能", release: "卸力", read: "读取", center: "中位保持", zero: "标零",
@@ -85,7 +86,63 @@ const SERVICE_ERRORS = {
   26: "MCU 故障中止（如被保持关节反馈丢失），已释放全部关节；请在链路诊断查看原因并检查硬件后重新进入校准",
   27: "标零验证超时：间隔 1 秒重写 3 次后，位置仍超出零位 ±0.05 rad，未开启力矩",
   28: "读数与零位差了整圈（舵机还记着上电后转过的圈数），未上力；标零时零位已写入。请给舵机断电再上电后重新读取，仍差整圈再标零一次",
+  29: "仍有保持力矩的关节，请先退出校准并卸力后再尝试复位舵机",
 };
+const SERVO_STATUS_NAMES = [[1, "电压异常"], [2, "编码器异常"], [4, "过温"], [8, "过流"], [32, "过载"]];
+const SERVO_STATUS_KNOWN = SERVO_STATUS_NAMES.reduce((mask, [bit]) => mask | bit, 0);
+const SERVICE_STATUS_DETAIL_ERRORS = new Set([2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 20, 21, 22]);
+
+function servoStatusText(status) {
+  const parts = SERVO_STATUS_NAMES.filter(([bit]) => status & bit).map(([, label]) => label);
+  const unknown = status & ~SERVO_STATUS_KNOWN;
+  if (unknown) parts.push(`未知位 0x${unknown.toString(16)}`);
+  return parts.length ? parts.join("、") : "无";
+}
+
+function serviceReplyText(reply) {
+  const name = state.joints[reply.index] || "关节";
+  const targetId = state.ids[reply.index];
+  const sourceId = reply.source_id ?? reply.value;
+  const subject = {
+    [SERVICE_OPERATIONS.set_id]: `改 ID ${reply.source_id ?? "?"} → ${name}（ID ${targetId}）`,
+    [SERVICE_OPERATIONS.reset]: `复位舵机 ID ${sourceId}`,
+    [SERVICE_OPERATIONS.read]: `读取 ${name}（ID ${targetId}）`,
+    [SERVICE_OPERATIONS.gains_read]: `读取 ${name} 增益`,
+    [SERVICE_OPERATIONS.gains_write]: `写入 ${name} 增益`,
+    [SERVICE_OPERATIONS.zero]: `ID ${targetId} 标零`,
+    [SERVICE_OPERATIONS.center]: `${name} 中位保持`,
+    [SERVICE_OPERATIONS.enable]: `${name} 使能`,
+    [SERVICE_OPERATIONS.release]: `${name} 卸力`,
+    [SCAN_OPERATION]: "扫描总线",
+  }[reply.operation] || "操作";
+  if (!reply.error) {
+    if (reply.operation === SERVICE_OPERATIONS.reset) {
+      return `${subject}（操作 ${reply.sequence}）已发送恢复出厂指令；舵机可能回到默认 ID/波特率，请重新扫描总线确认。`;
+    }
+    if (reply.operation === SERVICE_OPERATIONS.set_id) {
+      return `${subject} 已由硬件确认（操作 ${reply.sequence}，新 ID ${reply.value}）；请重新扫描确认。`;
+    }
+    if (reply.operation === SERVICE_OPERATIONS.zero) {
+      return `${subject} 已由硬件确认（操作 ${reply.sequence}，零位目标 raw ${reply.value}）；当前${state.held_joints?.includes(reply.index) ? "保持力矩" : "已卸力"}。`;
+    }
+    if (reply.gains) {
+      return `${subject} 已由硬件确认（操作 ${reply.sequence}）：${name} EEPROM P/D ${reply.gains.eeprom_p}/${reply.gains.eeprom_d}，RAM P/D ${reply.gains.live_p}/${reply.gains.live_d}。`;
+    }
+    return `${subject} 已由硬件确认（操作 ${reply.sequence}，返回值 ${reply.value}）；可继续选择关节操作。`;
+  }
+  let message = `${subject}（操作 ${reply.sequence}）被硬件拒绝，错误码 ${reply.error}：${SERVICE_ERRORS[reply.error] || "未知错误"}。`;
+  if (SERVICE_STATUS_DETAIL_ERRORS.has(reply.error)) {
+    const status = reply.value & 0xff;
+    message += status
+      ? ` 舵机状态 0x${status.toString(16).padStart(2, "0")}：${servoStatusText(status)}。`
+      : " 未收到舵机错误状态位（可能无应答或回读不一致）。";
+  } else if (reply.error === 18) {
+    message += ` 新 ID 上读回的 ID 为 ${reply.value}，目标为 ${targetId}。`;
+  } else if ([23, 27, 28].includes(reply.error)) {
+    message += ` 当前/最后读数 raw ${reply.value}。`;
+  }
+  return message + " 请检查后手动重试。";
+}
 // Valid Feetech bus IDs for the ID write (constants.py SERVO_MAX_DEVICE_ID; 254 is broadcast).
 const SERVO_ID_RANGE = [0, 253];
 const BLOCKERS = {
@@ -319,6 +376,8 @@ function renderControls() {
   const scanning = state?.servo_scan?.state === "running";
   for (const id of ["gain-read-group", "gain-write-group", "id-scan"]) element(id).disabled = !serviceReady() || gainBatch || scanning;
   element("id-write").disabled = !serviceReady() || gainBatch || scanning || !element("id-source").value;
+  element("id-reset").disabled = !serviceReady() || gainBatch || scanning || !element("id-source").value ||
+    (state?.held_joints?.length > 0) || state?.servo_scan?.state !== "done";
   element("export-status").disabled = !state;
   const capture = state?.capture;
   for (const id of ["capture-enabled", "capture-profile", "capture-duration"]) element(id).disabled = !capture || captureBusy;
@@ -374,10 +433,12 @@ function renderIdScan() {
   if (!scan) return;
   const shared = found.filter((entry) => entry.shared).length;
   const usable = found.filter((entry) => idSelectable(entry)).length;
+  const faulted = found.filter((entry) => entry.device_error).length;
   text("id-result", scan.state === "running" ? `${SCAN_STATES.running}：ID ${scan.next_id}/${scan.max_id}，已找到 ${found.length} 个` :
     scan.state === "failed" ? `${SCAN_STATES.failed}：${SERVICE_ERRORS[scan.error] || scan.message || scan.error}，可重试` :
     scan.state === "cancelled" ? `${SCAN_STATES.cancelled}（退出校准或卸力），请重新扫描` :
     `${SCAN_STATES.done}：找到 ${found.length} 个舵机，可改写 ${usable} 个` +
+      (faulted ? `；${faulted} 个舵机报错` : "") +
       (shared ? `；${shared} 个 ID 上有多个舵机重复，请断开其余、只留一个再扫描` : ""));
 }
 
@@ -393,7 +454,9 @@ function idScanLabel(entry, order, online) {
   if (entry.joint) parts.push(`已是 ${entry.joint}${online(entry.joint_index) ? "（在线）" : ""}`);
   if (entry.shared) parts.push("⚠ 重复：多个舵机共用此 ID");
   if (entry.unstable) parts.push("应答不稳定");
-  if (entry.device_error) parts.push("舵机报错");
+  if (entry.device_error) {
+    parts.push(entry.status ? `舵机报错（${servoStatusText(entry.status)}）` : "舵机报错");
+  }
   return parts.join(" · ");
 }
 
@@ -445,7 +508,7 @@ async function servo(action, index, gains = {}) {
   completedServices.delete(`${index}:${action}`);
   renderControls();
   try {
-    const confirm = action === "zero" || action === "gains_write" || action === "set_id";
+    const confirm = action === "zero" || action === "gains_write" || action === "set_id" || action === "reset";
     const result = await api("servo", {action, index, confirm, ...gains},
       action === "gains_write" ? GAIN_WRITE_REPLY_TIMEOUT_MS : API_TIMEOUT_MS);
     if (generation === calibrationGeneration && state?.mode === "calibrate") {
@@ -526,7 +589,7 @@ async function gainGroup(action) {
       const reply = await waitForReply(sequence, action);
       if (!reply) throw new Error(`${name} 未收到硬件回复，已停止`);
       if (action === "gains_write" && reply.error === 6) { offline.push(id); continue; }
-      if (reply.error) throw new Error(`${name} 失败：${SERVICE_ERRORS[reply.error] || reply.error}，已停止`);
+      if (reply.error) throw new Error(serviceReplyText(reply));
       done += 1;
     }
     text("gain-batch-result", `${summary()}。`);
@@ -558,6 +621,7 @@ function renderGains(index) {
 
 function resetCalibrationProgress() {
   if (element("id-confirm").open) element("id-confirm").close("cancel");
+  if (element("id-reset-confirm").open) element("id-reset-confirm").close("cancel");
   completedServices.clear();
   trackedService = null;
   calibrationGeneration += 1;
@@ -786,12 +850,7 @@ function render() {
   if (state.service_pending?.operation === SCAN_OPERATION) text("service-result", "正在扫描总线（只读）…");
   else if (state.service_pending) text("service-result", `等待操作 ${state.service_pending.sequence} 的 MCU 回复…`);
   else if (state.service_reply) {
-    const reply = state.service_reply;
-    const label = reply.operation === SERVICE_OPERATIONS.zero ? `ID ${state.ids[reply.index]} 标零` : "操作";
-    text("service-result", reply.error ? `${label} ${reply.sequence} 被硬件拒绝，错误码 ${reply.error}：${SERVICE_ERRORS[reply.error] || "未知错误"}（返回值 ${reply.value}）。请检查后手动重试。` :
-      reply.operation === SERVICE_OPERATIONS.zero ? `${label}已由硬件确认（操作 ${reply.sequence}，零位目标 raw ${reply.value}）；当前${state.held_joints?.includes(reply.index) ? "保持力矩" : "已卸力"}。` :
-      reply.gains ? `操作 ${reply.sequence} 已由硬件确认：${state.joints[reply.index]} EEPROM P/D ${reply.gains.eeprom_p}/${reply.gains.eeprom_d}，RAM P/D ${reply.gains.live_p}/${reply.gains.live_d}。` :
-      `操作 ${reply.sequence} 已由硬件确认，返回值 ${reply.value}；可继续选择关节操作。`);
+    text("service-result", serviceReplyText(state.service_reply));
   }
   const imuVector = (values) => state.imu_sample_received === false ? "未收到采样" :
     Array.isArray(values) ? values.map(angle).join(" / ") : "不可用";
@@ -1112,6 +1171,52 @@ element("id-write").addEventListener("click", async () => {
         element("id-joint").value !== String(index)) return;
     const sequence = await servo("set_id", index, {source_id: sourceId});
     if (sequence !== null) text("id-result", `改 ID 操作 ${sequence} 已提交：${sourceId} → ${targetId}（${name}），等待硬件确认。`);
+  };
+  dialog.showModal();
+});
+element("id-reset").addEventListener("click", () => {
+  if (!serviceReady()) return;
+  const sourceId = Number(element("id-source").value);
+  const [low, high] = SERVO_ID_RANGE;
+  if (!Number.isInteger(sourceId) || sourceId < low || sourceId > high) {
+    showError(new Error(`舵机 ID 必须是 ${low}–${high} 的整数`));
+    return;
+  }
+  const scanned = state.servo_scan?.found?.find((entry) => entry.id === sourceId);
+  if (!scanned) { showError(new Error(`扫描结果里没有 ID ${sourceId} 的舵机，请重新扫描`)); return; }
+  if (scanned.shared) { showError(new Error(`ID ${sourceId} 上有多个舵机，无法单独复位；请只保留一个舵机再扫描`)); return; }
+  if (state.held_joints?.length) { showError(new Error("请先退出校准并卸力，再尝试复位舵机")); return; }
+  const owner = state.ids.indexOf(sourceId);
+  const ownerOnline = owner >= 0 && Boolean((state.mask ?? 0) & (1 << owner));
+  const warning = ownerOnline ? `\n\n注意：ID ${sourceId} 现在是关节 ${state.joints[owner]}，恢复出厂后它可能离线，ID/波特率/中位/增益都可能回到默认值。` : "";
+  const dialog = element("id-reset-confirm");
+  const generation = calibrationGeneration;
+  text("id-reset-question", `向 ID ${sourceId} 的舵机发送恢复出厂指令？\n\n该操作不可撤销，可能把 ID、波特率、中位、增益和位置偏移恢复为出厂默认值。完成后必须重新扫描总线。${warning}`);
+  dialog.returnValue = "cancel";
+  dialog.querySelector("form").onsubmit = async (event) => {
+    event.preventDefault();
+    const run = dialog.open && event.submitter?.value === "reset";
+    dialog.close();
+    if (!run || generation !== calibrationGeneration || !serviceReady() ||
+        element("id-reset").disabled || element("id-source").value !== String(sourceId)) return;
+    const sequence = await servo("reset", 0, { source_id: sourceId });
+    if (sequence === null) return;
+    text("id-result", `复位操作 ${sequence} 已提交：ID ${sourceId}，等待硬件确认。`);
+    const reply = await waitForReply(sequence, "reset");
+    if (!reply) {
+      showError(new Error("复位操作未收到硬件回复，请检查连接后重新扫描"));
+      return;
+    }
+    if (reply.error) { text("id-result", serviceReplyText(reply)); return; }
+    text("id-result", serviceReplyText(reply));
+    // The reset instruction can reboot the servo; leave it time before the read-only rescan.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (generation !== calibrationGeneration || state?.mode !== "calibrate" || !serviceReady()) return;
+    try {
+      await api("servo/scan", {});
+      text("id-result", "复位指令已发送；正在重新扫描总线 ID 0–253（只读）…");
+      await refresh();
+    } catch (error) { showError(error); }
   };
   dialog.showModal();
 });

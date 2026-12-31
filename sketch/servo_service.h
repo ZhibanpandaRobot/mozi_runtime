@@ -25,6 +25,8 @@
 //                 A source ID answered by several servos fails with SERVICE_ID_SHARED before any write.
 //   SCAN_IDS      one bus ID per tick from the request value; stops at the first that answers (probed
 //                 SERVO_SCAN_PROBES times) or after SERVO_SCAN_BLOCK_IDS IDs.  Read-only: torque and holds untouched.
+//   RESET_SERVO   probe the source ID, require no held joints, send the Feetech factory RESET and wait before
+//                 completing.  The caller should rescan: some servo models restore ID/baud rate with this command.
 //   READ / GAINS_READ complete on the first tick without touching torque.
 class ServoService {
  public:
@@ -54,6 +56,7 @@ class ServoService {
     scanId = static_cast<uint8_t>(request.value);
     scanFlags = 0;
     scanPosition = 0;
+    scanStatus = 0;
     nextUs = micros();  // Not 0: micros() - 0 reads negative as int32 after 2^31 us (35.8 min) of uptime.
     attemptStage = -1;
     attempts = 0;
@@ -62,8 +65,16 @@ class ServoService {
 
   // Returns true exactly once on completion; the caller releases all joints on error.
   bool advance(FeetechBus& bus, uint32_t& heldMask, ReplyPacket& reply) {
-    if (!running || ((stage == RESET_MID || stage == VERIFY_MID || stage == GAIN_LOCK || stage == ID_LOCK ||
-                      stage == OFFSET_LOCK || stage == GAIN_COMPARE || stage == GAIN_VERIFY) &&
+    const bool done = advanceImpl(bus, heldMask, reply);
+    if (done && reply.error && errorCarriesStatus(reply.error)) reply.value = bus.transactionStatus();
+    return done;
+  }
+
+ private:
+  bool advanceImpl(FeetechBus& bus, uint32_t& heldMask, ReplyPacket& reply) {
+    if (!running || ((stage == RESET_MID || stage == VERIFY_MID || stage == RESET_SERVO_SETTLE ||
+                      stage == GAIN_LOCK || stage == ID_LOCK || stage == OFFSET_LOCK ||
+                      stage == GAIN_COMPARE || stage == GAIN_VERIFY) &&
                      static_cast<int32_t>(micros() - nextUs) < 0)) return false;
     reply = {};
     memcpy(reply.magic, REPLY_MAGIC, MAGIC_BYTES);
@@ -84,6 +95,7 @@ class ServoService {
       return true;
     }
     if (operation.operation == SCAN_IDS) return advanceScan(bus, reply);
+    if (operation.operation == RESET_SERVO) return advanceReset(bus, heldMask, reply);
     if (stage == PREPARE) {
       // Only the target leaves the held set; its torque is cleared by DISABLE_TORQUE (JOINT_ENABLE keeps it
       // torqued if it already was, and re-holds it at its present position).
@@ -163,17 +175,18 @@ class ServoService {
     return true;
   }
 
- private:
   ServicePacket operation = {};
   bool running = false;
   // Stages keep device ordering and delays local to the single bus owner.
   enum Stage { PREPARE, PROBE, DISABLE_TORQUE, RESET_MID, VERIFY_MID, HOLD_CENTER, HOLD_PRESENT, ENABLE_TORQUE,
+               RESET_SERVO_SETTLE,
                GAIN_COMPARE, GAIN_UNLOCK, GAIN_EEPROM, GAIN_LOCK, GAIN_RAM, GAIN_VERIFY,
                ID_PROBE_SOURCE, ID_CHECK_TARGET, ID_TORQUE_OFF, ID_UNLOCK, ID_WRITE, ID_LOCK, ID_VERIFY,
                OFFSET_READ, OFFSET_UNLOCK, OFFSET_WRITE, OFFSET_LOCK, OFFSET_VERIFY };
   uint8_t scanId = 0;  // SCAN_IDS: the bus ID probed on the next tick (then the one found).
   uint32_t scanFlags = 0;  // SCAN_IDS: SCAN_* flags gathered for scanId.
   uint16_t scanPosition = 0;  // SCAN_IDS: first present position word read at scanId (sign-magnitude, as sent).
+  uint8_t scanStatus = 0;  // SCAN_IDS: raw servo status bits seen across the probes for scanId.
   uint8_t lockId = 0;  // Bus ID to relock after a failed EEPROM write (changes to the new ID after an ID write).
   uint16_t presentPosition = 0;  // JOINT_ENABLE: raw position read in PROBE, used as the hold goal.
   int32_t midPosition = 0;  // ZERO: position read back after RESET_MID (within tolerance of CAL_HOLD_POS).
@@ -264,6 +277,7 @@ class ServoService {
     int32_t position = 0;
     bool positionValid = false, deviceError = false;
     const FeetechBus::Probe result = bus.probe(scanId, position, positionValid, deviceError);
+    scanStatus |= bus.transactionStatus();
     if (!(scanFlags & SCAN_FOUND)) {
       if (result == FeetechBus::Probe::None) {
         const unsigned last = sourceId() + SERVO_SCAN_BLOCK_IDS - 1;
@@ -285,7 +299,34 @@ class ServoService {
   }
 
   bool finishScan(ReplyPacket& reply) {
-    reply.value = static_cast<int32_t>(uint32_t(scanId) | scanFlags | uint32_t(scanPosition) << SCAN_POSITION_SHIFT);
+    if (scanStatus) {
+      scanFlags |= SCAN_STATUS;
+      scanFlags &= ~SCAN_POSITION;
+    }
+    const uint32_t detail = scanStatus ? uint32_t(scanStatus) : uint32_t(scanPosition);
+    reply.value = static_cast<int32_t>(uint32_t(scanId) | scanFlags | detail << SCAN_POSITION_SHIFT);
+    running = false;
+    return true;
+  }
+
+  // RESET_SERVO: send the Feetech factory RESET to one scanned bus ID.  It is a best-effort recovery command:
+  // the servo may reboot and/or restore its ID and baud rate, so the host must rescan afterwards.
+  bool advanceReset(FeetechBus& bus, uint32_t heldMask, ReplyPacket& reply) {
+    const uint8_t source = sourceId();
+    if (stage == PREPARE) {
+      if (heldMask) return fail(reply, SERVICE_RESET_BLOCKED);
+      int32_t position = 0;
+      bool positionValid = false, deviceError = false;
+      const FeetechBus::Probe result = bus.probe(source, position, positionValid, deviceError);
+      if (result == FeetechBus::Probe::Shared) return fail(reply, SERVICE_ID_SHARED);
+      if (result == FeetechBus::Probe::None) return fail(reply, SERVICE_PROBE_FAILED);
+      // Error status is expected here: the reset is an attempt to recover exactly that condition.
+      bus.resetServo(source);
+      nextUs = micros() + SERVO_RESET_SETTLE_US;
+      stage = RESET_SERVO_SETTLE;
+      return false;
+    }
+    reply.value = source;
     running = false;
     return true;
   }
@@ -430,6 +471,32 @@ class ServoService {
     reply.error = error;
     running = false;
     return true;
+  }
+
+  // These failures are bus transactions whose last reply carried the raw Feetech status byte.  The public
+  // advance() wrapper copies it into reply.value for the web UI.  Errors with a defined value (the position in
+  // SERVICE_ZERO_TIMEOUT, or the ID in SERVICE_ID_VERIFY_FAILED) are deliberately not in this set.
+  static bool errorCarriesStatus(uint16_t error) {
+    switch (error) {
+      case SERVICE_READBACK_FAILED:
+      case SERVICE_PROBE_FAILED:
+      case SERVICE_TORQUE_OFF_FAILED:
+      case SERVICE_GOAL_FAILED:
+      case SERVICE_TORQUE_ON_FAILED:
+      case SERVICE_MID_READ_FAILED:
+      case SERVICE_GAIN_READ_FAILED:
+      case SERVICE_GAIN_UNLOCK_FAILED:
+      case SERVICE_GAIN_LOCK_FAILED:
+      case SERVICE_GAIN_VERIFY_FAILED:
+      case SERVICE_ID_UNLOCK_FAILED:
+      case SERVICE_ID_LOCK_FAILED:
+      case SERVICE_OFFSET_UNLOCK_FAILED:
+      case SERVICE_OFFSET_LOCK_FAILED:
+      case SERVICE_OFFSET_VERIFY_FAILED:
+        return true;
+      default:
+        return false;
+    }
   }
   // ZERO / CENTER: an idempotent bus step that failed stays in its stage and runs again on the next tick,
   // CAL_STAGE_ATTEMPTS times in all, before the request fails.  Other operations fail at once, as before.

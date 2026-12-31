@@ -215,6 +215,9 @@ constexpr unsigned SERVO_SCAN_BLOCK_IDS = 16;
 constexpr unsigned SERVO_SCAN_PROBES = 3;
 constexpr uint32_t CAL_MID_INTERVAL_US = 1000000;
 constexpr uint32_t CAL_MID_SETTLE_US = 100000;
+// Feetech RESET (factory defaults) can reboot the servo; give it time before reporting the command complete so the
+// web UI can start a fresh bus scan without racing the reboot.  Keep this below SERVICE_REPLY_TIMEOUT_S.
+constexpr uint32_t SERVO_RESET_SETTLE_US = 500000;
 constexpr int32_t CAL_CENTER_TOLERANCE = int32_t(0.05f * SERVO_POSITION_STEPS / 6.283185307f);
 
 // Source policy profiles are metadata, never Feetech P/D register values.

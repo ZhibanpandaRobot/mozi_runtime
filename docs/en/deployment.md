@@ -39,6 +39,8 @@ arduino-cli compile --profile default --clean --verbose sketch
   4. Choose the servo and the destination joint (joints already online cannot be the destination), then confirm Write ID. After the MCU replies, check that the new ID is online and torque is off.
   - Factory-new servos all use ID 1, so connect only one new servo at a time and rewrite it before connecting the next. An ID shared by several servos is marked as duplicate in the scan and cannot be chosen: Feetech servos have no serial number, so a write would rename all of them (the MCU refuses it with error 24).
   - A wrong ID can be rewritten directly: after a scan in this calibration session, an online joint's ID may be chosen as the source, and the confirmation names the joint that will go offline. After any ID write, the MCU runs preflight on every joint again when you leave calibration.
+  - Scan, read and write failures show details. A servo error status byte is decoded as voltage, encoder, overheat, overcurrent or overload; without one, the message says the reply may be missing or the readback may differ. A failed ID write also names the source ID and destination joint.
+  - Try factory reset sends the Feetech RESET instruction to the selected source ID, then waits about 0.5 s. It cannot be undone: it may restore ID, baud rate, center, gains and position offset to factory defaults (some models return to ID 1). It requires every calibration hold to be released. After success the page clears the scan and scans again; the MCU re-runs preflight on every joint when you leave calibration. Use it only on a servo you are prepared to renumber and recalibrate, not on an assembled joint in use.
 
 ### Joints past an encoder end
 

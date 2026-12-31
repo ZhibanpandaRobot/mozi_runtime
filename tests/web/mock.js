@@ -46,10 +46,12 @@ window.mockReplyService = (error = window.mockServiceError) => {
     window.mockState.servo_gains[pending.index] = error ? {known: false, eeprom_writes: 0} :
       {...reply.gains, age_s: 0, known: true, eeprom_writes: 0};
   }
+  if (pending.operation === 9) reply.value = pending.source_id;
   delete reply.kp;
   delete reply.kd;
   window.mockState.service_reply = reply;
   window.mockState.service_pending = null;
+  if (!error && pending.operation === 9) window.mockState.servo_scan = null;
 };
 window.fetch = async (url, options = {}) => {
   const body = options.body ? JSON.parse(options.body) : null;
@@ -104,16 +106,18 @@ window.fetch = async (url, options = {}) => {
     const entry = (id, position, extra = {}) => ({id, position, shared: false, unstable: false, device_error: false,
       joint: null, joint_index: null, ...extra});
     window.mockState.servo_scan = {state: "done", next_id: 254, max_id: 253, error: 0, found: [
-      entry(1, 2048, {shared: true}), entry(2, 100),
+      entry(1, 2048, {shared: true}), entry(2, 100, {device_error: true, status: 0x22}),
       entry(window.mockState.ids[1], 1000, {joint: window.mockState.joints[1], joint_index: 1})]};
     return {ok: true, json: async () => ({sequence: ++window.mockServiceSequence, pending: true})};
   }
   if (url === "/api/servo") {
-    const operations = {zero: 0, center: 1, read: 2, gains_read: 3, gains_write: 4, enable: 5, release: 6, set_id: 7};
+    const operations = {zero: 0, center: 1, read: 2, gains_read: 3, gains_write: 4, enable: 5, release: 6, set_id: 7,
+      reset: 9};
     const sequence = ++window.mockServiceSequence;
     window.mockState.service_reply = null;
     window.mockState.service_pending = {sequence, operation: operations[body.action], index: body.index,
-      ...(body.action === "gains_write" ? {kp: body.kp, kd: body.kd} : {})};
+      ...(body.action === "gains_write" ? {kp: body.kp, kd: body.kd} : {}),
+      ...(["set_id", "reset"].includes(body.action) ? {source_id: body.source_id} : {})};
     if (window.mockServiceAutoReply) window.mockReplyService();
     return {ok: true, json: async () => ({sequence, pending: true})};
   }

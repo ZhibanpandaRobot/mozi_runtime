@@ -1075,13 +1075,15 @@ def test_single_joint_enable_and_release_track_held_joints():
     assert runtime.status()["held_joints"] == []
 
 
-def _scan_value(servo_id, *flags, position=None):
+def _scan_value(servo_id, *flags, position=None, status=None):
     value = servo_id
     for flag in flags:
         value |= flag
     if position is not None:
         raw = (-position | wire.SCAN_POSITION_SIGN) if position < 0 else position
         value |= wire.SCAN_POSITION | raw << wire.SCAN_POSITION_SHIFT
+    if status is not None:
+        value |= wire.SCAN_STATUS | status << wire.SCAN_POSITION_SHIFT
     return value - (1 << 32) if value >= 1 << 31 else value
 
 
@@ -1111,8 +1113,8 @@ def test_servo_scan_walks_the_bus_and_blocks_shared_ids():
         assert sent[2] == wire.SCAN_IDS and sent[5] == wire.decode_scan(value)["id"] + 1
     scan = runtime.status()["servo_scan"]
     assert scan["state"] == "running" and scan["next_id"] == _MOTOR_IDS[1] + 1
-    assert scan["found"][0] == {"id": 1, "position": 2048, "shared": True, "unstable": False, "device_error": False,
-                                "joint": None, "joint_index": None}
+    assert scan["found"][0] == {"id": 1, "position": 2048, "status": None, "shared": True, "unstable": False,
+                                "device_error": False, "joint": None, "joint_index": None}
     assert scan["found"][1]["position"] == -5 and not scan["found"][1]["shared"]
     assert scan["found"][2]["joint"] == _MOTOR_NAMES[1] and scan["found"][2]["joint_index"] == 1
     # Empty blocks to the end finish the scan.
@@ -1171,6 +1173,45 @@ def test_servo_scan_walks_the_bus_and_blocks_shared_ids():
     runtime.receive(state_packet(sequence=803, flags=wire.BRIDGE_OK | wire.CALIBRATING, mask=all_online & ~(1 << 2)))
     with pytest.raises(ValueError, match="scan the bus in this calibration session"):
         runtime.service("set_id", 2, confirm=True, source_id=_MOTOR_IDS[1])
+
+
+def test_servo_reset_carries_status_detail_and_requires_a_fresh_scan():
+    """Factory reset: only a freshly scanned single servo, never while a joint is held, then force a rescan."""
+    from mozi.constants import SERVO_MAX_DEVICE_ID
+    runtime, clock = ready_runtime()
+    runtime.set_mode("calibrate")
+    clock.now += 0.05
+    runtime.heartbeat()
+    runtime.receive(state_packet(sequence=810, flags=wire.BRIDGE_OK | wire.CALIBRATING, mask=0))
+    with pytest.raises(ValueError, match="Scan the bus"):
+        runtime.service("reset", 0, confirm=True, source_id=1)
+    runtime.scan_servos()
+    _reply(runtime, runtime.service_pending, wire.SCAN_IDS, 0,
+           _scan_value(1, wire.SCAN_FOUND, wire.SCAN_DEVICE_ERROR, status=0x22))
+    while runtime.service_pending:
+        last = min(runtime.servo_scan["next_id"] + 15, SERVO_MAX_DEVICE_ID)
+        _reply(runtime, runtime.service_pending, wire.SCAN_IDS, 0, _scan_value(last))
+    entry = runtime.status()["servo_scan"]["found"][0]
+    assert entry["status"] == 0x22 and entry["device_error"] and entry["position"] is None
+    with pytest.raises(ValueError, match="confirmed"):
+        runtime.service("reset", 0, source_id=1)
+    with pytest.raises(ValueError, match="source_id"):
+        runtime.service("reset", 0, confirm=True)
+    with pytest.raises(ValueError, match="No scanned servo at ID 2"):
+        runtime.service("reset", 0, confirm=True, source_id=2)
+    sent = len(runtime.bridge.sent)
+    pending = runtime.service("reset", 0, confirm=True, source_id=1)
+    assert wire.SERVICE.unpack(runtime.bridge.sent[sent][1])[2:] == (wire.RESET_SERVO, 0, 0, 1)
+    _reply(runtime, pending, wire.RESET_SERVO, 0, 1)
+    status = runtime.status()
+    assert status["service_reply"]["error"] == 0 and status["service_reply"]["source_id"] == 1
+    assert status["service_reply"]["operation"] == wire.RESET_SERVO and status["servo_scan"] is None
+    runtime.held_joints.add(0)
+    with pytest.raises(ValueError, match="Release all held joints"):
+        runtime.service("reset", 0, confirm=True, source_id=1)
+    runtime.held_joints.discard(0)
+    with pytest.raises(ValueError, match="Scan the bus in this calibration session"):
+        runtime.service("reset", 0, confirm=True, source_id=1)
 
 
 def test_set_servo_id_requires_confirm_and_refuses_bus_conflicts():

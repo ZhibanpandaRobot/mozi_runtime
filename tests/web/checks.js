@@ -319,6 +319,8 @@ async function checkIdScan() {
   assert(options[1].disabled && options[1].textContent.includes("重复"), "a shared ID is listed but cannot be chosen");
   assert(!options[2].disabled && options[2].textContent.includes("#2") && options[2].textContent.includes("位置 100"),
     "a single new servo is selectable, numbered, with its position");
+  assert(options[2].textContent.includes("舵机报错") && options[2].textContent.includes("编码器异常") &&
+    options[2].textContent.includes("过载"), "a scan error lists the decoded servo status bits");
   assert(!options[3].disabled && options[3].textContent.includes("在线"),
     "an online joint's own ID (a wrong earlier write) can be chosen again");
   assert(document.querySelector("#id-joint option[value='1']").disabled &&
@@ -341,6 +343,31 @@ async function checkIdScan() {
   click("#id-confirm [value=write]");
   await waitFor(() => writes().length === 1, "confirmed ID write is submitted once");
   assert(writes()[0].body.source_id === 2 && writes()[0].body.index === 0, "confirmed source and target");
+  const readDetail = serviceReplyText({operation: 2, index: 0, error: 7, value: 0x22, sequence: 42});
+  const writeDetail = serviceReplyText({operation: 7, index: 0, source_id: 2, error: 7, value: 0x22, sequence: 43});
+  assert(readDetail.includes("读取") && readDetail.includes("0x22") && readDetail.includes("编码器异常") &&
+    readDetail.includes("过载"), "read failure shows the decoded raw servo status");
+  assert(writeDetail.includes("改 ID 2") && writeDetail.includes("0x22") && writeDetail.includes("过载"),
+    "ID write failure names the source and shows the decoded raw servo status");
+  window.mockState.held_joints = [];  // Reset requires every calibration hold to be released first.
+  await pause(POLL_WAIT_MS);
+  const resets = () => window.mockCalls.filter((call) => call.body?.action === "reset");
+  const reset = document.querySelector("#id-reset");
+  assert(!reset.disabled, "a freshly scanned, unheld servo can be reset");
+  reset.click();
+  assert(document.querySelector("#id-reset-confirm").open && !resets().length,
+    "reset asks for a second confirmation");
+  click("#id-reset-confirm [value=cancel]");
+  await pause();
+  assert(!resets().length, "cancel leaves the reset unsent");
+  reset.click();
+  click("#id-reset-confirm [value=reset]");
+  await waitFor(() => resets().length === 1, "confirmed reset is submitted once");
+  assert(resets()[0].body.source_id === 2 && resets()[0].body.index === 0 && resets()[0].body.confirm === true,
+    "confirmed reset carries its source and explicit confirmation");
+  const resetIndex = window.mockCalls.indexOf(resets()[0]);
+  await waitFor(() => window.mockCalls.slice(resetIndex + 1).some((call) => call.url === "/api/servo/scan"),
+    "a successful reset starts a fresh read-only scan");
   window.mockState.mask = mask;
   await pause(POLL_WAIT_MS);
 }

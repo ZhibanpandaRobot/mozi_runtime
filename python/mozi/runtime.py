@@ -1042,11 +1042,18 @@ class Runtime:
                 if reply["operation"] == wire.SCAN_IDS:
                     self._scan_reply_locked(reply)
                 else:
+                    if pending.get("source_id") is not None:
+                        reply["source_id"] = pending["source_id"]
                     self.service_reply = reply
                     if reply["operation"] == wire.SET_SERVO_ID and not reply["error"]:
                         if pending.get("source_id") in _MOTOR_IDS:
                             self.held_joints.discard(_MOTOR_IDS.index(pending["source_id"]))
                         self._scan_renamed_locked(pending.get("source_id"), reply["index"])
+                    elif reply["operation"] == wire.RESET_SERVO and not reply["error"]:
+                        # A factory reset may change the servo ID/baud rate.  Force a fresh scan before any
+                        # further ID or reset operation.
+                        self.servo_scan = None
+                        self._servo_scan_generation = None
                 self.diagnostics.emit("service_reply", duration_ms=(self.clock() - pending["sent_at"]) * MILLISECONDS_PER_SECOND,
                                       **reply)
             else:
@@ -1570,22 +1577,24 @@ class Runtime:
 
         Actions (calibration mode only): read, center, zero (confirm), gains_read, gains_write (confirm),
         enable (torque one joint on at its present position), release (torque one joint off),
-        set_id (confirm; rewrite the servo answering at source_id to this joint's configured bus ID).
+        set_id (confirm; rewrite the servo answering at source_id to this joint's configured bus ID),
+        reset (confirm; send the factory-reset instruction to the scanned servo at source_id).
         """
         operations = {"zero": wire.ZERO, "center": wire.CENTER, "read": wire.READ,
                       "gains_read": wire.GAINS_READ, "gains_write": wire.GAINS_WRITE,
-                      "enable": wire.JOINT_ENABLE, "release": wire.JOINT_RELEASE, "set_id": wire.SET_SERVO_ID}
-        if action not in operations or (action in ("zero", "gains_write", "set_id") and confirm is not True):
-            raise ValueError("Unknown action, or zero calibration / gain write / ID write not confirmed")
-        if (source_id is not None) != (action == "set_id"):
-            raise ValueError("source_id is required by set_id and only accepted by set_id")
+                      "enable": wire.JOINT_ENABLE, "release": wire.JOINT_RELEASE, "set_id": wire.SET_SERVO_ID,
+                      "reset": wire.RESET_SERVO}
+        if action not in operations or (action in ("zero", "gains_write", "set_id", "reset") and confirm is not True):
+            raise ValueError("Unknown action, or zero calibration / gain write / ID write / reset not confirmed")
+        if (source_id is not None) != (action in ("set_id", "reset")):
+            raise ValueError("source_id is required by set_id/reset and only accepted by those actions")
         value = 0
-        if action == "set_id":
+        if action in ("set_id", "reset"):
             if type(source_id) is not int or not 0 <= source_id <= SERVO_MAX_DEVICE_ID:
                 raise ValueError(f"source_id must be an integer in [0, {SERVO_MAX_DEVICE_ID}]")
             if type(index) is not int or not 0 <= index < len(_MOTOR_IDS):
                 raise ValueError("Invalid joint index")
-            if source_id == _MOTOR_IDS[index]:
+            if action == "set_id" and source_id == _MOTOR_IDS[index]:
                 raise ValueError("The servo already has this joint's ID")
             value = source_id
         if action == "gains_write":
@@ -1601,10 +1610,12 @@ class Runtime:
                 self._check_gain_write(index, kp, kd)
             if action == "set_id":
                 self._check_id_write_locked(index, source_id)
+            if action == "reset":
+                self._check_reset_locked(source_id)
             self.service_reply = None
             sequence = self._submit_service_locked(
                 operations[action], index, value, action=action,
-                **({"source_id": source_id} if action == "set_id" else {}),
+                **({"source_id": source_id} if action in ("set_id", "reset") else {}),
                 **({"kp": kp, "kd": kd} if action == "gains_write" else {}))
             if action == "gains_write":
                 self._record_gain_write(index, kp, kd)
@@ -1664,7 +1675,8 @@ class Runtime:
         result = wire.decode_scan(reply["value"])
         if result["found"]:
             joint = next((index for index, motor_id in enumerate(_MOTOR_IDS) if motor_id == result["id"]), None)
-            scan["found"].append({**{key: result[key] for key in ("id", "position", "shared", "unstable", "device_error")},
+            scan["found"].append({**{key: result[key]
+                                     for key in ("id", "position", "status", "shared", "unstable", "device_error")},
                                   "joint": _MOTOR_NAMES[joint] if joint is not None else None, "joint_index": joint})
         scan["next_id"] = result["id"] + 1
         if scan["next_id"] > SERVO_MAX_DEVICE_ID:
@@ -1707,6 +1719,21 @@ class Runtime:
                                      "scan the bus in this calibration session first")
         if mask & (1 << index):
             raise ValueError(f"Joint {_MOTOR_NAMES[index]} (ID {_MOTOR_IDS[index]}) already answers on the bus")
+
+    def _check_reset_locked(self, source_id):
+        """Under lock: factory reset needs a fresh single-servo scan result and no held joints."""
+        if self.held_joints:
+            raise ValueError("Release all held joints before resetting a servo")
+        scan = self.servo_scan
+        fresh = (scan is not None and scan["state"] == "done" and
+                 self._servo_scan_generation == self.motion_generation)
+        if not fresh:
+            raise ValueError("Scan the bus in this calibration session before resetting a servo")
+        scanned = next((entry for entry in scan["found"] if entry["id"] == source_id), None)
+        if scanned is None:
+            raise ValueError(f"No scanned servo at ID {source_id}; scan the bus first")
+        if scanned["shared"]:
+            raise ValueError(f"Several servos answer at ID {source_id}; connect only one of them and scan again")
 
     def _check_gain_write(self, index, kp, kd):
         """EEPROM endurance guard: space writes per joint and cap the count that can reach EEPROM."""
