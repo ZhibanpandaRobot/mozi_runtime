@@ -1097,6 +1097,13 @@ def test_servo_scan_walks_the_bus_and_blocks_shared_ids():
     runtime.heartbeat()
     all_online = (1 << len(_MOTOR_IDS)) - 1
     runtime.receive(state_packet(sequence=800, flags=wire.BRIDGE_OK | wire.CALIBRATING, mask=all_online & ~1))
+    # A failed initial submission must end the scan instead of leaving it "running" forever.
+    notify = runtime.bridge.notify
+    runtime.bridge.notify = lambda *_: (_ for _ in ()).throw(RuntimeError("bridge down"))
+    with pytest.raises(RuntimeError, match="bridge down"):
+        runtime.scan_servos()
+    runtime.bridge.notify = notify
+    assert runtime.status()["servo_scan"]["state"] == "failed"
     pending = runtime.scan_servos()
     assert wire.SERVICE.unpack(runtime.bridge.sent[-1][1])[2:] == (wire.SCAN_IDS, 0, 0, 0)
     with pytest.raises(ValueError, match="pending"):
@@ -1145,7 +1152,9 @@ def test_servo_scan_walks_the_bus_and_blocks_shared_ids():
     with pytest.raises(ValueError, match="scan the bus in this calibration session"):
         runtime.service("set_id", 2, confirm=True, source_id=_MOTOR_IDS[3])
     # A failed scan request (the MCU released everything) and a disarm mid-scan both end the scan.
+    assert runtime.status()["service_reply"] is not None
     runtime.scan_servos()
+    assert runtime.status()["service_reply"] is None  # Starting a scan clears the previous operation reply.
     _reply(runtime, runtime.service_pending, wire.SCAN_IDS, 0, 0, error=2)
     status = runtime.status()
     assert status["servo_scan"]["state"] == "failed" and status["service_reply"]["error"] == 2
