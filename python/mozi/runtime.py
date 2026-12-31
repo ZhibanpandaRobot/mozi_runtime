@@ -1646,10 +1646,15 @@ class Runtime:
         """
         with self.lock:
             self._check_service_ready_locked()
+            self.service_reply = None
             self.servo_scan = {"state": "running", "next_id": 0, "max_id": SERVO_MAX_DEVICE_ID, "found": [],
                                "error": 0}
             self._servo_scan_generation = self.motion_generation
-            sequence = self._submit_service_locked(wire.SCAN_IDS, 0, 0, action="scan")
+            try:
+                sequence = self._submit_service_locked(wire.SCAN_IDS, 0, 0, action="scan")
+            except Exception as exc:
+                self.servo_scan.update(state="failed", error=0, message=str(exc))
+                raise
             return {"sequence": sequence, "pending": True}
 
     def _scan_reply_locked(self, reply):

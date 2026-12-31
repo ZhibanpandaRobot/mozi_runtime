@@ -343,6 +343,18 @@ async function checkIdScan() {
   assert(writes()[0].body.source_id === 2 && writes()[0].body.index === 0, "confirmed source and target");
   window.mockState.mask = mask;
   await pause(POLL_WAIT_MS);
+  // The scan uses servo_scan (no service_reply on success), so its shared status must follow that state.
+  const completedScan = window.mockState.servo_scan;
+  window.mockState.service_pending = {sequence: window.mockServiceSequence + 1, operation: 8, index: 0, sent_at: 0};
+  window.mockState.servo_scan = {...completedScan, state: "running", next_id: 40};
+  await pause(POLL_WAIT_MS);
+  assert(document.querySelector("#service-result").textContent.includes("正在扫描"), "a pending scan is shown as scanning");
+  window.mockState.service_pending = null;
+  window.mockState.servo_scan = completedScan;
+  await pause(POLL_WAIT_MS);
+  assert(document.querySelector("#service-result").textContent.includes("扫描完成") &&
+    !document.querySelector("#service-result").textContent.includes("正在扫描"),
+    "completing a scan replaces the pending status");
 }
 
 async function checkCapture() {

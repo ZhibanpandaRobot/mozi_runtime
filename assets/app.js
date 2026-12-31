@@ -793,6 +793,14 @@ function render() {
       reply.gains ? `操作 ${reply.sequence} 已由硬件确认：${state.joints[reply.index]} EEPROM P/D ${reply.gains.eeprom_p}/${reply.gains.eeprom_d}，RAM P/D ${reply.gains.live_p}/${reply.gains.live_d}。` :
       `操作 ${reply.sequence} 已由硬件确认，返回值 ${reply.value}；可继续选择关节操作。`);
   }
+  // A successful scan has no service_reply: the runtime records it in servo_scan instead.
+  // Derive the shared status from that state so completion (or cancellation) replaces the
+  // pending message instead of leaving “正在扫描” on screen forever.
+  else if (state.servo_scan?.state === "running") text("service-result", "正在扫描总线（只读）…");
+  else if (state.servo_scan?.state === "done") text("service-result", "扫描完成（只读，未改变舵机）");
+  else if (state.servo_scan?.state === "cancelled") text("service-result", "扫描已取消；请重新扫描");
+  else if (state.servo_scan?.state === "failed") text("service-result", "扫描失败；请重试");
+  else text("service-result", "等待校准操作");
   const imuVector = (values) => state.imu_sample_received === false ? "未收到采样" :
     Array.isArray(values) ? values.map(angle).join(" / ") : "不可用";
   const imuDetails = [["策略传感器 X / Y / Z 加速度 (m/s²)", imuVector(state.acceleration_ms2)],
