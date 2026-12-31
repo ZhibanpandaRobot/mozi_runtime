@@ -324,6 +324,11 @@ async function checkIdScan() {
   assert(document.querySelector("#id-joint option[value='1']").disabled &&
     !document.querySelector("#id-joint option[value='0']").disabled, "only free target joints can be chosen");
   assert(document.querySelector("#id-result").textContent.includes("重复"), "the summary reports duplicate IDs");
+  const targetOption = document.querySelector("#id-joint option[value='0']");
+  const targetText = targetOption.firstChild;
+  await pause(POLL_WAIT_MS);
+  assert(targetOption.firstChild === targetText,
+    "status polling must not replace option nodes in the target dropdown, which closes it under the pointer");
   const source = document.querySelector("#id-source");
   source.value = "2";
   source.dispatchEvent(new Event("change"));
