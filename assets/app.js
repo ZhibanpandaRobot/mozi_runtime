@@ -336,49 +336,59 @@ function renderControls() {
 
 // Scanned servos -> the source dropdown.  Rebuilt only when the scan result changes, keeping the selection.
 let idScanSignature = "";
+let idJointMask = null;
 function renderIdScan() {
   const scan = state.servo_scan;
   const mask = state.mask ?? 0;
   const online = (index) => Boolean(mask & (1 << index));
-  for (const option of element("id-joint").options) {
-    const taken = online(Number(option.value));
-    option.disabled = taken;
-    option.textContent = `${option.dataset.label}${taken ? "（在线，ID 已占用）" : ""}`;
-  }
   const targets = element("id-joint");
-  if (targets.selectedOptions[0]?.disabled) {
-    const free = [...targets.options].find((option) => !option.disabled);
-    if (free) targets.value = free.value;
+  // Only the online mask changes the target list. Rewriting every option on each 200 ms
+  // status poll replaces the option nodes inside an open native dropdown, closing it
+  // under the pointer. Refresh once per mask change and defer while it has focus.
+  if (mask !== idJointMask && document.activeElement !== targets) {
+    idJointMask = mask;
+    for (const option of targets.options) {
+      const taken = online(Number(option.value));
+      const label = `${option.dataset.label}${taken ? "（在线，ID 已占用）" : ""}`;
+      option.disabled = taken;
+      if (option.textContent !== label) option.textContent = label;
+    }
+    if (targets.selectedOptions[0]?.disabled) {
+      const free = [...targets.options].find((option) => !option.disabled);
+      if (free) targets.value = free.value;
+    }
   }
   const found = scan?.found ?? [];
-  const signature = JSON.stringify([scan?.state, scan?.next_id, found, mask]);
-  if (signature === idScanSignature) return;
-  idScanSignature = signature;
+  const signature = JSON.stringify([scan?.state, found, mask]);
   const select = element("id-source");
-  const previous = select.value;
-  select.replaceChildren();
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = !scan ? "请先扫描总线" : scan.state === "running" ? "扫描中…" :
-    found.some((entry) => idSelectable(entry)) ? "选择要改写的舵机" : "没有可改写的舵机";
-  select.append(placeholder);
-  found.forEach((entry, order) => {
-    const option = document.createElement("option");
-    option.value = entry.id;
-    option.textContent = idScanLabel(entry, order, online);
-    option.disabled = !idSelectable(entry);
-    select.append(option);
-  });
-  const keep = [...select.options].find((option) => option.value === previous && !option.disabled);
-  select.value = keep ? previous : "";
+  if (signature !== idScanSignature && document.activeElement !== select) {
+    idScanSignature = signature;
+    const previous = select.value;
+    select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = !scan ? "请先扫描总线" : scan.state === "running" ? "扫描中…" :
+      found.some((entry) => idSelectable(entry)) ? "选择要改写的舵机" : "没有可改写的舵机";
+    select.append(placeholder);
+    found.forEach((entry, order) => {
+      const option = document.createElement("option");
+      option.value = entry.id;
+      option.textContent = idScanLabel(entry, order, online);
+      option.disabled = !idSelectable(entry);
+      select.append(option);
+    });
+    const keep = [...select.options].find((option) => option.value === previous && !option.disabled);
+    select.value = keep ? previous : "";
+  }
   if (!scan) return;
   const shared = found.filter((entry) => entry.shared).length;
   const usable = found.filter((entry) => idSelectable(entry)).length;
-  text("id-result", scan.state === "running" ? `${SCAN_STATES.running}：ID ${scan.next_id}/${scan.max_id}，已找到 ${found.length} 个` :
+  const message = scan.state === "running" ? `${SCAN_STATES.running}：ID ${scan.next_id}/${scan.max_id}，已找到 ${found.length} 个` :
     scan.state === "failed" ? `${SCAN_STATES.failed}：${SERVICE_ERRORS[scan.error] || scan.message || scan.error}，可重试` :
     scan.state === "cancelled" ? `${SCAN_STATES.cancelled}（退出校准或卸力），请重新扫描` :
     `${SCAN_STATES.done}：找到 ${found.length} 个舵机，可改写 ${usable} 个` +
-      (shared ? `；${shared} 个 ID 上有多个舵机重复，请断开其余、只留一个再扫描` : ""));
+      (shared ? `；${shared} 个 ID 上有多个舵机重复，请断开其余、只留一个再扫描` : "");
+  if (element("id-result").textContent !== message) text("id-result", message);
 }
 
 // Shared IDs cannot be addressed one servo at a time.  An online joint's ID (e.g. one written by mistake) stays
